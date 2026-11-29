@@ -54,6 +54,7 @@ class MockRobot:
         # "NO MODEL" state instead.
         self.avoid_available = 1
         self.avoid_enabled = 0
+        self.manual_hold = 0
         self.avoid_state = AVOID_CLEAR
         self.avoid_steer = 0
         self.avoid_stride = 100
@@ -139,6 +140,13 @@ class MockRobot:
                 'imu': self.fake_imu(),
                 'pico_fw_expected': 20261129,
                 'legs_diag': self.fake_diag(),
+                'wp_dist_m': 42.7, 'hdop': 1.1, 'vision_ms': 410,
+                'cpu_temp_c': 61.5, 'throttle_flags': 0x50000,
+                'manual_hold': self.manual_hold, 'reidentifying': 0, 'client_age_s': 0.4,
+                'events': [
+                    {'time_unix': int(time.time()) - 30, 'kind': 'aborted', 'leg': 'RR', 'joint': None},
+                    {'time_unix': int(time.time()) - 30, 'kind': 'stall', 'leg': 'RR', 'joint': 'knee'},
+                ],
             }
 
     def fake_imu(self):
@@ -385,6 +393,17 @@ def go():
 @app.route('/stop', methods=['POST'])
 def stop():
     robot.stop()
+    return jsonify({"ok": True})
+
+
+@app.route('/manual_hold', methods=['POST'])
+def manual_hold():
+    robot.manual_hold = 1 if request.form.get('on', '0') in ('1', 'true') else 0
+    return jsonify({"ok": True, "manual_hold": bool(robot.manual_hold)})
+
+
+@app.route('/reidentify', methods=['POST'])
+def reidentify():
     return jsonify({"ok": True})
 
 

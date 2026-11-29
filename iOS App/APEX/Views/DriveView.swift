@@ -236,6 +236,14 @@ struct StartupCard: View {
                     .apexButton(.stop, tall: true)
                     .disabled(!live)
             }
+            // Manual hold-in-place: march in place, steering ignored. The state
+            // comes from /api/state (nil on an older Pi, shown as off).
+            let held = store.state?.robot?.manual_hold == true
+            Button(held ? "Hold in place: ON" : "Hold in place: off") {
+                store.setHold(!held)
+            }
+            .apexButton(held ? .on : .normal)
+            .disabled(!live)
         }
     }
 }

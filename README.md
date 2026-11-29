@@ -10,7 +10,7 @@ APEX is designed to walk across varied outdoor terrain using real-time inverse k
  
 ![Status](https://img.shields.io/badge/status-in%20progress-yellow)
 ![Platform](https://img.shields.io/badge/SBC-Raspberry%20Pi%205-red)
-![Firmware](https://img.shields.io/badge/MCU-RP2040%20%C3%974-blue)
+![Firmware](https://img.shields.io/badge/MCU-RP2350%20%C3%974-blue)
 ![License](https://img.shields.io/badge/license-MIT-green)
 
 ![APEX render in the field](Photos/APEX_in_field.jpg)
@@ -95,7 +95,7 @@ On the robot this runs inside a ROS 2 Docker container (privileged, host network
  
 ### Pico Firmware
  
-Flash each Pico with MicroPython, then copy the contents of `Code/Pico/` to the Pico filesystem. The main loop starts automatically on boot. **The legs do not move on their own** -- each Pico just holds its power-on position under light PID until it's homed. From the web dashboard: home each leg individually, then **Stand**, then **Go**. A **Stop** control cuts motor power without losing homing. Home is only accepted while the robot is stopped, and a Pico refuses all motion until it has been homed since it last powered up.
+The leg controllers are Raspberry Pi Pico 2 boards (RP2350). Flash each one with the MicroPython build for the Pico 2, then copy the contents of `Code/Pico/` to the Pico filesystem. The main loop starts automatically on boot. **The legs do not move on their own** -- each Pico just holds its power-on position under light PID until it's homed. From the web dashboard: home each leg individually, then **Stand**, then **Go**. A **Stop** control cuts motor power without losing homing. Home is only accepted while the robot is stopped, and a Pico refuses all motion until it has been homed since it last powered up.
  
 ### ⚠ Before powering the motors
  
@@ -134,7 +134,8 @@ More details, and a guide to installing it on your own phone, are coming soon.
 | Per-motor current sensing (BTS7960 `IS`, MCP3208) | Built, not yet run on hardware |
 | Foot-contact abort (current-based, replaces FSR) | Built, shipped disabled — thresholds need bench calibration |
 | Motor Currents dashboard panel | Complete |
-| Diagnostics dashboard panel (IMU roll/pitch, Pico link and firmware version, joint angles and tracking error) | Complete — web dashboard only so far |
+| Diagnostics panel (IMU, Pico link/firmware, angles and tracking error, Pi health, HDOP, waypoint distance, vision time, event log) | Complete — web dashboard and iOS app |
+| Manual-driving safety: client link watchdog (stops and stands if the dashboard/app goes quiet for 3 s), hold in place, re-identify legs | Complete — simulated, needs a bench check |
 | Mechanical build | In progress |
 | Custom PCB | In progress |
 | CAD files | In progress |
@@ -154,7 +155,7 @@ More details, and a guide to installing it on your own phone, are coming soon.
 APEX/
 ├── Code/
 │   ├── Pi5/             # Raspberry Pi 5 code (ROS 2 node, dashboard, sensors, vision)
-│   └── Pico/            # RP2040 MicroPython firmware (one copy runs on every leg)
+│   └── Pico/            # RP2350 (Raspberry Pi Pico 2) MicroPython firmware (one copy runs on every leg)
 ├── CAD/                 # Fusion 360 leg and body models, PCB V1 design and Gerber files
 ├── ANSYS FEA/           # ANSYS Workbench structural rigidity analyses of components
 ├── Photos/              # CAD renders

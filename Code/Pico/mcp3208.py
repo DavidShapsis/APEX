@@ -4,7 +4,7 @@ from machine import Pin, SPI
 class MCP3208:
     """Microchip MCP3208: 8-channel, 12-bit SAR ADC over SPI.
 
-    Default pins are the RP2040's hardware SPI0 on GP16-19, which is how every
+    Default pins are the RP2350's (Pico 2's) hardware SPI0 on GP16-19, which is how every
     leg board wires its MCP3208 (DOUT->GP16, CS->GP17, CLK->GP18, DIN->GP19).
     """
 

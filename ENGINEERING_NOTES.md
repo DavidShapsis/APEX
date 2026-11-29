@@ -236,6 +236,8 @@ pack-voltage work, so it was merged by hand rather than unzipped.
 | PID output jumped 0 → 80% at the 1° deadband edge; a loaded knee limit-cycled on it | Output ramps from 0 at 1° to the full value at 1.5° (`DEADBAND_RAMP_DEG`) | `hold` knee drive switching on/off 72×/s → 0; walking tracking unchanged, full duty 11% → 9% (both measured on the 24-step gait; 8% at 26) |
 | Touchdown abort false-tripped at the 3.0 A placeholders | Ships disabled (`None`) until calibrated | `walk` with 3.0 A: trips on the first swing |
 | No way to see the IMU, a missed reflash, or how well each leg tracks | Dashboard **Diagnostics** panel: live IMU roll/pitch; per leg, link age, firmware version (Pico `FW_VERSION` vs Pi `EXPECTED_PICO_FW`), encoder errors, angles, tracking error. Appended to the status message and `/api/state`; older dashboards and the iOS app ignore the new fields | checked in headless Chrome against `dashboard_preview.py` |
+| Manual driving had no protection against the client going away; no way to march in place on command; a re-mapped Pico needed a power cycle | Client link watchdog (manual mode: no dashboard/app poll for 3 s -> settle to stand; autonomous exempt), Hold in place (march in place via the BLOCKED path), Re-identify legs (pause heartbeats 2.5 s, collect fresh `LEG` announcements, swap the map in one step) | `client-drop` manual walk stops 3.05 s after the last poll, autonomous keeps going; `manual-hold` sweep 12.6 -> 4.5 -> 12.6 cm; `reidentify` swapped FL/RR boards remapped, 0 cm of motion, refused while walking |
+| Missing read-only stats | Added to the status message, `/api/state`, the dashboard's Diagnostics panel and the iOS Diagnostics card: STALL / CONTACT / ABORTED event log (last 20), distance to the next waypoint (read-only `Navigator.distance_to_active`, works in manual too), GPS HDOP, vision inference time, Pi CPU temperature and throttle flags (`pi_health.py`) | unit test + round trip through `stream_server`; dashboard checked in headless Chrome |
 
 Notes:
 
@@ -869,10 +871,10 @@ self-addressed 512-byte blocks — each block carries its own target flash
 address, so a valid `.uf2` can be assembled by writing to different regions in
 one file. Concretely:
 
-1. Take the stock MicroPython `.uf2` for the RP2040 (interpreter only, empty
+1. Take the stock MicroPython `.uf2` for the RP2350 / Pico 2 (interpreter only, empty
    filesystem).
 2. Separately build a small littlefs filesystem image — MicroPython's default
-   internal filesystem format on RP2040 — containing the three files above with
+   internal filesystem format on the RP2350 — containing the three files above with
    their default values already in place.
 3. Convert that filesystem image into `.uf2` blocks targeting the flash address
    where that specific MicroPython build expects its filesystem to live.

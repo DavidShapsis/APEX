@@ -225,6 +225,10 @@ final class RobotStore {
     func stopMotors() { command("/stop") }
     func toggleNav() { command("/toggle_nav") }
     func toggleAvoid() { command("/toggle_avoid") }
+    /// Manual hold-in-place (march in place). Sends the wanted state, not a toggle.
+    func setHold(_ on: Bool) { command("/manual_hold", form: ["on": on ? "1" : "0"]) }
+    /// Rebuild the Pi's leg-to-UART map (about 3 s; refused while walking).
+    func reidentifyLegs() { command("/reidentify") }
     func navControl(_ action: String) { command("/nav_control", form: ["action": action]) }
 
     func toggleLeg(_ leg: Int) {

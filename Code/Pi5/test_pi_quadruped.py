@@ -244,6 +244,83 @@ class TestPi5QuadrupedSoftware(unittest.TestCase):
         finally:
             controller.close_hardware()
 
+    @patch('serial.Serial')
+    def test_event_log_and_extras(self, mock_serial):
+        """STALL / CONTACT / ABORTED lines land in the event log (newest
+        first, ABORTED's leg taken from its port) and the status message
+        carries the extras and the log at fixed positions."""
+        port = MagicMock()
+        mock_serial.return_value = port
+        controller = PiQuadrupedController()
+        try:
+            controller.port_by_leg[2] = port
+            controller.record_event_line(port, "STALL,2,knee")
+            controller.record_event_line(port, "ABORTED,1.0,2.0,3.0")
+            controller.record_event_line(port, "CONTACT,9,pitch")     # unknown leg
+            controller.record_event_line(port, "POS,2,0,0,0,0,1")     # not an event
+            block = controller.events_block()
+            self.assertEqual(len(block), 1 + 4 * 20)
+            self.assertEqual(block[0], 3)
+            self.assertEqual(block[1 + 1:1 + 4], [2, -1, 1])       # CONTACT, leg ?, pitch
+            self.assertEqual(block[5 + 1:5 + 4], [3, 2, -1])       # ABORTED, RR from port
+            self.assertEqual(block[9 + 1:9 + 4], [1, 2, 2])        # STALL, RR, knee
+            for _ in range(25):
+                controller.record_event_line(port, "STALL,0,roll")
+            self.assertEqual(controller.events_block()[0], 20, "log keeps the last 20")
+
+            controller.extra_readout = [427, 110, 410, 615, 0x50000]
+            captured = {}
+            controller.homing_status_pub = MagicMock()
+            controller.homing_status_pub.publish = lambda m: captured.setdefault('d', list(m.data))
+            controller.publish_homing_status()
+            d = captured['d']
+            self.assertEqual(len(d), 186)        # + manual hold, re-identify, client age
+            self.assertEqual(d[97:102], [427, 110, 410, 615, 0x50000])
+            self.assertEqual(d[102], 20)
+        finally:
+            controller.close_hardware()
+
+    @patch('serial.Serial')
+    def test_reidentify_and_client_watchdog(self, mock_serial):
+        """Re-identify: refused while walking; fresh announcements win; a leg
+        that did not announce keeps its port unless another leg claimed it.
+        Client watchdog: stops a MANUAL walk with no client, not an autonomous one."""
+        import pi5_main as P
+        mock_serial.return_value = MagicMock()
+        controller = PiQuadrupedController()
+        try:
+            ports = [MagicMock(port=f'/dev/p{i}') for i in range(4)]
+            controller.port_by_leg = {0: ports[0], 1: ports[1], 2: ports[2], 3: ports[3]}
+            controller.walking_enabled = True
+            self.assertFalse(controller.request_reidentify(), "refused while walking")
+            controller.walking_enabled = False
+            self.assertTrue(controller.request_reidentify())
+            # Boards on ports 0 and 2 now announce each other's ids; leg 3 is silent.
+            controller.register_leg_announcement(ports[0], "LEG,2,1")
+            controller.register_leg_announcement(ports[2], "LEG,0,1")
+            controller.register_leg_announcement(ports[1], "LEG,1,1")
+            self.assertIs(controller.port_by_leg[0], ports[0], "old map stays until the swap")
+            controller.reid_started -= P.REID_WINDOW_S + 0.1
+            new = controller.service_reidentify()
+            self.assertIs(new[0], ports[2])
+            self.assertIs(new[2], ports[0])
+            self.assertIs(new[1], ports[1])
+            self.assertIs(new[3], ports[3], "silent leg keeps its unclaimed port")
+            self.assertIsNone(controller.reid_started)
+
+            # Client watchdog.
+            controller.walking_enabled = True
+            controller.client_seen_t = time.monotonic()
+            self.assertFalse(controller.check_client_link(), "client is fresh")
+            controller.client_seen_t = time.monotonic() - P.CLIENT_TIMEOUT_S - 0.5
+            controller.current_mode = RobotMode.AUTONOMOUS
+            self.assertFalse(controller.check_client_link(), "autonomous runs are exempt")
+            controller.current_mode = RobotMode.MANUAL
+            self.assertTrue(controller.check_client_link(), "manual walk with no client stops")
+            self.assertFalse(controller.walking_enabled)
+        finally:
+            controller.close_hardware()
+
 if __name__ == '__main__':
     print("Executing standalone headless validation suite...")
     unittest.main()

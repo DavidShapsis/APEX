@@ -56,7 +56,7 @@ class SensorHub:
         self._lock = threading.Lock()
         self._imu = {"roll": 0.0, "pitch": 0.0, "ok": False, "t": 0.0}
         self._nav = {"lat": 0.0, "lon": 0.0, "has_fix": False,
-                     "satellites": 0, "heading": None, "t": 0.0,
+                     "satellites": 0, "hdop": None, "heading": None, "t": 0.0,
                      # "t" is bumped every poll (GPS drain succeeds even with no
                      # fix); "heading_t" only on a *good* compass read and
                      # "fix_t" only on a positional GGA, so a compass or GPS
@@ -159,6 +159,7 @@ class SensorHub:
                 self._nav["lon"] = self.gps.lon
                 self._nav["has_fix"] = self.gps.has_fix
                 self._nav["satellites"] = self.gps.satellites
+                self._nav["hdop"] = getattr(self.gps, "hdop", None)
                 # GPSReader.fix_t is time.monotonic() (our clock) of its last
                 # positional GGA; carried through so the caller can spot a GPS
                 # that has gone silent with has_fix still latched True.

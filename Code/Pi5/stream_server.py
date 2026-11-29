@@ -12,6 +12,26 @@ import dashboard_page
 LEG_NAMES = ['FL', 'FR', 'RR', 'RL']
 
 
+EVENT_KIND_NAMES = {1: 'stall', 2: 'contact', 3: 'aborted'}
+JOINT_CODE_NAMES = {0: 'roll', 1: 'pitch', 2: 'knee'}
+
+
+def _throttle_bits(flags):
+    """Decoded Pi firmware throttle flags (vcgencmd get_throttled), or None."""
+    if flags is None:
+        return None
+    return {
+        'under_voltage_now': bool(flags & 0x1),
+        'freq_capped_now': bool(flags & 0x2),
+        'throttled_now': bool(flags & 0x4),
+        'soft_temp_limit_now': bool(flags & 0x8),
+        'under_voltage_since_boot': bool(flags & 0x10000),
+        'freq_capped_since_boot': bool(flags & 0x20000),
+        'throttled_since_boot': bool(flags & 0x40000),
+        'soft_temp_limit_since_boot': bool(flags & 0x80000),
+    }
+
+
 def _empty_leg_diag():
     """Per-leg diagnostics before the controller has reported any."""
     return {'age_ms': None, 'fw': None, 'pose': None, 'track_err': None,
@@ -31,6 +51,13 @@ class RobodogStreamer(Node):
         self.stop_pub = self.create_publisher(Bool, '/apex/homing/cmd_stop', 10)
         self.deactivate_leg_pub = self.create_publisher(Int32, '/apex/homing/cmd_deactivate_leg', 10)
         self.reactivate_leg_pub = self.create_publisher(Int32, '/apex/homing/cmd_reactivate_leg', 10)
+        self.reidentify_pub = self.create_publisher(Bool, '/apex/homing/cmd_reidentify', 10)
+        self.manual_hold_pub = self.create_publisher(Bool, '/apex/navigation/manual_hold', 10)
+        # Client link heartbeat: every /status or /api/state poll from the
+        # dashboard or the app counts. pi5_main stops a MANUAL walk when these
+        # stop arriving (CLIENT_TIMEOUT_S). Throttled to 2 per second.
+        self.client_hb_pub = self.create_publisher(Bool, '/apex/client/heartbeat', 10)
+        self._last_client_hb = 0.0
         # Float64: float32 rounds a latitude near 40 deg to ~0.4 m. Must match
         # the subscriber in pi5_main.py.
         self.waypoints_pub = self.create_publisher(
@@ -76,6 +103,9 @@ class RobodogStreamer(Node):
             'imu': {'valid': 0, 'roll': None, 'pitch': None},
             'pico_fw_expected': None,
             'legs_diag': [_empty_leg_diag() for _ in range(4)],
+            'wp_dist_m': None, 'hdop': None, 'vision_ms': None,
+            'cpu_temp_c': None, 'throttle_flags': None, 'events': [],
+            'manual_hold': 0, 'reidentifying': 0, 'client_age_s': None,
         }
 
         self.app.add_url_rule('/video_feed', 'video_feed', self.video_feed)
@@ -94,6 +124,8 @@ class RobodogStreamer(Node):
         self.app.add_url_rule('/waypoints', 'get_waypoints', self.get_waypoints, methods=['GET'])
         self.app.add_url_rule('/set_waypoints', 'set_waypoints', self.set_waypoints, methods=['POST'])
         self.app.add_url_rule('/nav_control', 'nav_control', self.nav_control, methods=['POST'])
+        self.app.add_url_rule('/manual_hold', 'manual_hold', self.manual_hold, methods=['POST'])
+        self.app.add_url_rule('/reidentify', 'reidentify', self.reidentify, methods=['POST'])
 
     def homing_status_callback(self, msg):
         data = list(msg.data)
@@ -116,6 +148,9 @@ class RobodogStreamer(Node):
                 'imu': {'valid': 0, 'roll': None, 'pitch': None},
                 'pico_fw_expected': None,
                 'legs_diag': [_empty_leg_diag() for _ in range(4)],
+                'wp_dist_m': None, 'hdop': None, 'vision_ms': None,
+                'cpu_temp_c': None, 'throttle_flags': None, 'events': [],
+                'manual_hold': 0, 'reidentifying': 0, 'client_age_s': None,
             }
             if len(data) >= 15:
                 status.update({
@@ -181,6 +216,33 @@ class RobodogStreamer(Node):
                         'enc_errors': b[9],
                     })
                 status['legs_diag'] = legs
+            if len(data) >= 102:
+                # See extra_readout in pi5_main: -1 = no data.
+                dist_dm, hdop100, vis_ms, temp10, flags = data[97:102]
+                status['wp_dist_m'] = dist_dm / 10.0 if dist_dm >= 0 else None
+                status['hdop'] = hdop100 / 100.0 if hdop100 >= 0 else None
+                status['vision_ms'] = vis_ms if vis_ms >= 0 else None
+                status['cpu_temp_c'] = temp10 / 10.0 if temp10 >= 0 else None
+                status['throttle_flags'] = flags if flags >= 0 else None
+            if len(data) >= 183:
+                # Event log, newest first (see events_block in pi5_main).
+                n = max(0, min(20, data[102]))
+                events = []
+                for i in range(n):
+                    t, kind, leg, joint = data[103 + i * 4:107 + i * 4]
+                    events.append({
+                        'time_unix': t,
+                        'kind': EVENT_KIND_NAMES.get(kind, 'unknown'),
+                        'leg': LEG_NAMES[leg] if 0 <= leg < 4 else None,
+                        'joint': JOINT_CODE_NAMES.get(joint),
+                    })
+                status['events'] = events
+            if len(data) >= 186:
+                # See control_block in pi5_main.
+                hold, reid, age_ds = data[183:186]
+                status['manual_hold'] = hold
+                status['reidentifying'] = reid
+                status['client_age_s'] = age_ds / 10.0 if age_ds >= 0 else None
             self.homing_status = status
 
     def index(self):
@@ -299,7 +361,42 @@ class RobodogStreamer(Node):
         self.reactivate_leg_pub.publish(msg)
         return jsonify({"ok": True})
 
+    def _client_seen(self):
+        """A dashboard or app just polled: publish the client heartbeat
+        (at most twice a second)."""
+        now = time.monotonic()
+        if now - self._last_client_hb >= 0.5:
+            self._last_client_hb = now
+            msg = Bool()
+            msg.data = True
+            self.client_hb_pub.publish(msg)
+
+    def manual_hold(self):
+        """Manual hold-in-place (march in place). Form field on=1/0 sets it;
+        without it, toggles the state the controller last reported."""
+        raw = request.form.get('on')
+        if raw is None:
+            new = not bool(self.homing_status.get('manual_hold'))
+        else:
+            new = raw.strip().lower() in ('1', 'true', 'on', 'yes')
+        msg = Bool()
+        msg.data = new
+        self.manual_hold_pub.publish(msg)
+        return jsonify({"ok": True, "manual_hold": new})
+
+    def reidentify(self):
+        """Rebuild the leg-to-UART map from fresh Pico announcements (~2.5 s).
+        The controller refuses it while walking, starting or recovering."""
+        if self.homing_status.get('walking'):
+            return jsonify({"ok": False,
+                            "error": "Stop walking before re-identifying legs."}), 409
+        msg = Bool()
+        msg.data = True
+        self.reidentify_pub.publish(msg)
+        return jsonify({"ok": True})
+
     def status(self):
+        self._client_seen()
         # frame_age lets the dashboard tell a dead camera from a dropped stream.
         with self.lock:
             t = self.frame_time
@@ -322,6 +419,7 @@ class RobodogStreamer(Node):
 
         Add ?compact=1 for a single-line response.
         """
+        self._client_seen()
         s = self.homing_status
         with self.lock:
             t = self.frame_time
@@ -377,6 +475,7 @@ class RobodogStreamer(Node):
             'heading_deg': heading,                 # true north, filtered
             'compass_point': (self.COMPASS_POINTS[int(round(heading / 45)) % 8]
                               if heading is not None else None),
+            'hdop': s.get('hdop'),                  # lower is better; null = not reported
         }
 
         p = s.get('power') or {}
@@ -403,6 +502,9 @@ class RobodogStreamer(Node):
                 'standing': s.get('standing') == 1,
                 'walking': s.get('walking') == 1,
                 'steering_deg': self.current_direction,   # last angle sent from a client
+                'manual_hold': s.get('manual_hold') == 1,   # marching in place (manual mode)
+                'reidentifying': s.get('reidentifying') == 1,
+                'client_age_s': s.get('client_age_s'),
             },
             'legs': legs,
             'health': {
@@ -425,6 +527,8 @@ class RobodogStreamer(Node):
                 'waypoint_index': wp_index,
                 'waypoint_total': wp_total,
                 'route_complete': wp_total > 0 and wp_index >= wp_total,
+                # Metres to the waypoint being driven to; null without a fix or a route.
+                'distance_to_waypoint_m': s.get('wp_dist_m'),
                 # The last route sent from the dashboard or app.
                 'waypoints': [{'lat': w[0], 'lon': w[1]} for w in self.waypoints],
             },
@@ -436,7 +540,13 @@ class RobodogStreamer(Node):
                 'state_code': code,
                 'steer_deg': s.get('avoid_steer', 0),
                 'stride_pct': s.get('avoid_stride', 100),
+                'inference_ms': s.get('vision_ms'),   # null = no fresh depth frame
             },
+            'pi': dict({'cpu_temp_c': s.get('cpu_temp_c'),
+                        'throttle_flags': s.get('throttle_flags')},
+                       **(_throttle_bits(s.get('throttle_flags')) or {})),
+            # STALL / CONTACT / ABORTED, newest first.
+            'events': list(s.get('events') or []),
             'camera': {
                 'frame_age_s': frame_age,
                 'live': frame_age is not None and frame_age <= 2,

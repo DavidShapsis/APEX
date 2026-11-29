@@ -759,6 +759,7 @@ class Sim:
         self._next_rec = 0.0
         self.pi_alive = True
         self.stride_override = None     # None = 1.0 (manual); 0.0 = hold, like BLOCKED / nav pause
+        self.client_alive = True        # a dashboard / app is polling (client heartbeat)
         self.ctl = None
         self.phase = ''
         orig_hook = threading.excepthook
@@ -804,6 +805,9 @@ class Sim:
             now = t.time()
             if hasattr(c, 'control_loop_t'):
                 c.control_loop_t = t.monotonic()     # the heartbeat follows this
+            if self.client_alive and hasattr(c, 'client_seen_t'):
+                with c.serial_lock:
+                    c.client_seen_t = t.monotonic()  # as stream_server's poll heartbeat
             with c.serial_lock:
                 snap_target_dir = c.target_direction
                 snap_last_dir = c.last_sent_direction
@@ -813,6 +817,8 @@ class Sim:
             roll_tilt = pitch_tilt = 0.0
             chosen_direction = snap_target_dir
             stride_scale = 1.0 if self.stride_override is None else self.stride_override
+            if getattr(c, 'manual_hold', False) and c.current_mode == P.RobotMode.MANUAL:
+                chosen_direction, stride_scale = 0, 0.0   # as main(): march in place
             if hasattr(c, 'cmd_direction'):
                 with c.serial_lock:
                     c.cmd_direction = chosen_direction
@@ -851,6 +857,8 @@ class Sim:
                     c.last_sent_roll = roll_tilt
                     c.last_sent_stride_scale = stride_scale
             for s, line in c.read_pico_lines():
+                if hasattr(c, 'record_event_line'):
+                    c.record_event_line(s, line)     # dashboard event log, as in main()
                 if c.register_leg_announcement(s, line):
                     continue
                 if c.record_motor_currents(line):
@@ -883,6 +891,9 @@ class Sim:
                 if line.startswith('ABORTED'):
                     self.note(f'{s.port}: {line[:60]}')
                     c.handle_recovery(line, s)
+            if hasattr(c, 'check_client_link'):
+                c.check_client_link()
+                c.service_reidentify()
             t.sleep(0.01)
 
     # --- physics + recording hooks (driver thread, everything parked) ----
@@ -1469,6 +1480,114 @@ def scenario_pi_restart(args):
     return sim
 
 
+def scenario_client_drop(args):
+    """The dashboard / app stops polling while the robot walks."""
+    print('\n== client-drop: the dashboard / app stops reaching the robot mid-walk ==')
+    for mode in ('MANUAL', 'AUTONOMOUS'):
+        marks = {}
+
+        def body(sim):
+            sim.home_all()
+            sim.stand()
+            sim.go()
+            sim.wait(2.0)
+            if mode == 'AUTONOMOUS':
+                with sim.ctl.serial_lock:
+                    sim.ctl.current_mode = sim.P.RobotMode.AUTONOMOUS
+            marks['t'] = sim.clock.now
+            sim.client_alive = False
+            for _ in range(200):
+                sim.wait(0.05)
+                if not sim.ctl.walking_enabled:
+                    marks['stopped'] = sim.clock.now - marks['t']
+                    break
+            sim.wait(1.0)
+        sim = Sim(touchdown=False, verbose=args.verbose)
+        sim.run_scenario(body)
+        if 'stopped' in marks:
+            print(f'  {mode:10s}: walk stopped {marks["stopped"]:.2f} s after the last poll; '
+                  f'standing={sim.ctl.standing}')
+        else:
+            print(f'  {mode:10s}: still walking 10 s after the last poll (expected for AUTONOMOUS)')
+    return None
+
+
+def scenario_manual_hold(args):
+    """Hold-in-place while walking, then release."""
+    marks = {}
+
+    def body(sim):
+        sim.home_all()
+        sim.stand()
+        sim.go()
+        sim.wait(3.0)
+        marks['walk'] = (sim.clock.now, sim.clock.now + 4.0)
+        sim.wait(4.0)
+        with sim.ctl.serial_lock:
+            sim.ctl.manual_hold = True
+        sim.wait(1.0)
+        marks['hold'] = (sim.clock.now, sim.clock.now + 4.0)
+        sim.wait(4.0)
+        with sim.ctl.serial_lock:
+            sim.ctl.manual_hold = False
+        sim.wait(1.0)
+        marks['free'] = (sim.clock.now, sim.clock.now + 4.0)
+        sim.wait(4.0)
+    sim = Sim(touchdown=False, verbose=args.verbose)
+    sim.run_scenario(body)
+    print('\n== manual-hold: walk, hold in place, release ==')
+
+    def sweep(a, b):
+        best = 0.0
+        for leg in G.LEG_ORDER:
+            ys = [L['foot'][1] for t, _, legs in sim.rec if a < t < b
+                  for l2, L in legs.items() if l2 == leg and L['foot'][2] >= GROUND_Z - CONTACT_EPS_CM]
+            if ys:
+                best = max(best, max(ys) - min(ys))
+        return best
+    for k in ('walk', 'hold', 'free'):
+        print(f'  {k:5s}: planted-foot fore/aft sweep {sweep(*marks[k]):5.1f} cm')
+    print('  (~15 cm = full stride, ~4-5 cm = marching in place; still walking throughout:'
+          f' {sim.ctl.walking_enabled})')
+    return sim
+
+
+def scenario_reidentify(args):
+    """Re-identify legs after two boards' LEG_IDs are swapped (e.g. cables swapped)."""
+    marks = {}
+
+    def body(sim):
+        sim.home_all()
+        sim.stand()
+        c = sim.ctl
+        marks['before'] = {l: s.port for l, s in c.port_by_leg.items()}
+        # Refused while walking:
+        sim.go()
+        marks['refused_walking'] = not c.request_reidentify()
+        sim.ctl.request_stand()
+        sim.wait(4.5)
+        # Swap the IDs two boards announce, as if their cables had been swapped.
+        a, b = sim.picos[G.LEG_FL], sim.picos[G.LEG_RR]
+        a.g['LEG_ID'], b.g['LEG_ID'] = G.LEG_RR, G.LEG_FL
+        marks['t'] = sim.clock.now
+        marks['started'] = c.request_reidentify()
+        sim.wait(0.5)
+        marks['stand_refused'] = not c.request_stand()
+        sim.wait(3.0)
+        marks['after'] = {l: s.port for l, s in c.port_by_leg.items()}
+        marks['active'] = c.reid_started is not None
+    sim = Sim(touchdown=False, verbose=args.verbose)
+    sim.run_scenario(body)
+    print('\n== reidentify: FL and RR boards swap LEG_IDs, then Re-identify legs ==')
+    print(f'  refused while walking: {marks["refused_walking"]}; started while standing: '
+          f'{marks["started"]}; Stand refused during it: {marks["stand_refused"]}; '
+          f'finished: {not marks["active"]}')
+    for leg in G.LEG_ORDER:
+        print(f'  {G.LEG_NAMES[leg]:11s} {marks["before"].get(leg)} -> {marks["after"].get(leg)}')
+    _slam_report(sim, marks['t'], window=3.0, label='during re-identify')
+    return sim
+
+
 def scenario_pico_reset_fast(args):
     """Pico resets and a frame reaches it before the Pi has heard its first report."""
     marks = {}
@@ -1780,6 +1899,9 @@ SCENARIOS = {
     'hold': scenario_hold,
     'stop-during-go': scenario_stop_during_go,
     'pi-restart': scenario_pi_restart,
+    'client-drop': scenario_client_drop,
+    'manual-hold': scenario_manual_hold,
+    'reidentify': scenario_reidentify,
     'home-while-walking': scenario_home_while_walking,
     'encoder-gc': scenario_encoder_gc,
 }

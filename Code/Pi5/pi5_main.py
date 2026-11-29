@@ -1,6 +1,7 @@
 import threading
 import math
 import time
+from collections import deque
 import serial
 import struct
 import rclpy
@@ -59,6 +60,7 @@ from stream_server import RobodogStreamer
 from navigation import GPSReader, CompassReader, Navigator
 from imu import IMU
 from sensor_hub import SensorHub
+from pi_health import PiHealth
 from boot_display import BootDisplay
 
 # Vision-based obstacle avoidance is optional and guarded: it pulls in
@@ -221,6 +223,28 @@ CONTROL_LOOP_STALE_S = 0.5
 # (or nothing -- firmware too old to report it) was missed in a reflash; it is
 # logged and flagged on the dashboard.
 EXPECTED_PICO_FW = 20261129
+
+# Event log for the dashboard: the last EVENT_LOG_LEN STALL / CONTACT / ABORTED
+# lines, with the time, leg and joint. Codes go into the status message.
+EVENT_LOG_LEN = 20
+EVENT_KINDS = {'STALL': 1, 'CONTACT': 2, 'ABORTED': 3}
+JOINT_CODES = {'roll': 0, 'pitch': 1, 'knee': 2}
+
+# Client link watchdog. The dashboard and the iOS app both poll the robot
+# about once a second; stream_server turns those polls into a heartbeat on
+# /apex/client/heartbeat. While the robot is walking (or starting to) in
+# MANUAL mode and no client has been heard for this long, it settles to the
+# stand pose and holds -- a phone that locks, a closed tab or a Wi-Fi drop
+# stops the walk instead of leaving it walking with nobody steering.
+# AUTONOMOUS runs are exempt: they may legitimately have no client at all.
+CLIENT_TIMEOUT_S = 3.0
+
+# Re-identify legs. Heartbeats to the Picos are paused for this long: each
+# Pico drops into its Pi-lost state after 1 s of silence (PI_TIMEOUT_MS) and
+# then announces LEG,<id>,<homed> every 500 ms, so 2.5 s collects at least
+# two announcements from every board. Not walking, so nothing is playing
+# that the pause could stop; a standing robot keeps holding its pose.
+REID_WINDOW_S = 2.5
 # Each Pico reports its measured joint angles every 200 ms (POS line). A report
 # older than this is not trusted as "where the leg is now".
 LEG_POSE_MAX_AGE_S = 1.0
@@ -322,6 +346,12 @@ class PiQuadrupedController(Node):
             Int32, '/apex/homing/cmd_deactivate_leg', self.deactivate_leg_callback, 10)
         self.reactivate_leg_sub = self.create_subscription(
             Int32, '/apex/homing/cmd_reactivate_leg', self.reactivate_leg_callback, 10)
+        self.reidentify_sub = self.create_subscription(
+            Bool, '/apex/homing/cmd_reidentify', self.reidentify_callback, 10)
+        self.manual_hold_sub = self.create_subscription(
+            Bool, '/apex/navigation/manual_hold', self.manual_hold_callback, 10)
+        self.client_heartbeat_sub = self.create_subscription(
+            Bool, '/apex/client/heartbeat', self.client_heartbeat_callback, 10)
         self.homing_status_pub = self.create_publisher(Int32MultiArray, '/apex/homing/status', 10)
 
         # --- Hardware Serial Setup ---
@@ -380,6 +410,20 @@ class PiQuadrupedController(Node):
         # [valid, roll*10, pitch*10] from the IMU, refreshed by the control loop
         # for the dashboard (it is shown even when the robot is not walking).
         self.imu_readout = [0, 0, 0]
+        # [distance to the active waypoint dm, GPS HDOP*100, vision inference ms,
+        #  Pi CPU temperature*10 (deg C), Pi throttle flags], -1 = no data.
+        # Refreshed by the control loop just before each status publish.
+        self.extra_readout = [-1, -1, -1, -1, -1]
+        # (unix time s, kind code, leg id or -1, joint code or -1), newest last.
+        self.events = deque(maxlen=EVENT_LOG_LEN)
+        # Manual hold-in-place (march in place), from the dashboard / app.
+        self.manual_hold = False
+        # monotonic time a dashboard / app client was last heard, or None.
+        self.client_seen_t = None
+        # Re-identify legs: monotonic start time while one is running, and the
+        # map being built from fresh announcements (see request_reidentify).
+        self.reid_started = None
+        self.reid_map = {}
         # True once anything has been sent that could have moved a leg away
         # from the pose it was homed in (a motion frame, a recovery, a Stop,
         # which lets it sag). Only matters against firmware that sends no POS
@@ -609,7 +653,8 @@ class PiQuadrupedController(Node):
         # (simulated: 112 deg slam). Only allowed once the robot is stopped.
         with self.serial_lock:
             busy = (self.standing or self.walking_enabled or self.walk_pending is not None
-                    or self.current_activity == RobotActivity.RECOVERY)
+                    or self.current_activity == RobotActivity.RECOVERY
+                    or self.reid_started is not None)
         if busy:
             self.get_logger().error(
                 f"Refusing to home {LEG_NAMES.get(leg_id, leg_id)}: the robot is standing "
@@ -755,6 +800,9 @@ class PiQuadrupedController(Node):
         if not all(self.homed.values()):
             self.get_logger().error("Refusing to stand: not every leg is homed yet.")
             return False
+        if self.reid_started is not None:
+            self.get_logger().error("Refusing to stand: legs are being re-identified.")
+            return False
         with self.serial_lock:
             self.walk_pending = None    # Stand during Go's ramp cancels the walk
         if self.walking_enabled:
@@ -849,6 +897,9 @@ class PiQuadrupedController(Node):
                 return True
         if not (self.standing and all(self.homed.values())):
             self.get_logger().error("Refusing to walk: home every leg and Stand first.")
+            return False
+        if self.reid_started is not None:
+            self.get_logger().error("Refusing to walk: legs are being re-identified.")
             return False
         pack_mv = self.pack_voltage_mv()
         if 0 <= pack_mv < PACK_CUTOFF_MV:
@@ -1014,6 +1065,149 @@ class PiQuadrupedController(Node):
             self.settle_to_stand()
         return True
 
+    # --- Dashboard / app controls ---------------------------------------
+
+    def reidentify_callback(self, msg):
+        if msg.data:
+            self.request_reidentify()
+
+    def manual_hold_callback(self, msg):
+        with self.serial_lock:
+            self.manual_hold = bool(msg.data)
+        self.get_logger().info(
+            "Manual hold ON: marching in place, steering ignored." if msg.data
+            else "Manual hold OFF.")
+
+    def client_heartbeat_callback(self, msg):
+        with self.serial_lock:
+            self.client_seen_t = time.monotonic()
+
+    def check_client_link(self):
+        """Settle to the stand pose if the robot is walking (or starting to) in
+        MANUAL mode and no dashboard / app client has been heard for
+        CLIENT_TIMEOUT_S. True if it acted. Called every control-loop pass."""
+        with self.serial_lock:
+            moving = self.walking_enabled or self.walk_pending is not None
+            manual = self.current_mode == RobotMode.MANUAL
+            seen = self.client_seen_t
+        if not (moving and manual):
+            return False
+        if seen is not None and time.monotonic() - seen <= CLIENT_TIMEOUT_S:
+            return False
+        self.get_logger().error(
+            f"No dashboard or app has been heard for over {CLIENT_TIMEOUT_S:.0f} s while "
+            "driving manually. Stopping the walk and holding the stand pose; press Go to "
+            "resume once reconnected.")
+        self.settle_to_stand()
+        return True
+
+    def request_reidentify(self):
+        """Rebuild the leg -> UART map from fresh announcements, without
+        power-cycling the Picos. Refused while walking, starting, recovering or
+        already re-identifying. True if started.
+
+        Heartbeats are paused for REID_WINDOW_S; every Pico times out after 1 s
+        and announces LEG,<id> again, and register_leg_announcement collects
+        those into reid_map. The old map stays in force meanwhile, so Stop still
+        reaches the right boards. service_reidentify then swaps the maps in one
+        step. Home, Stand and Go are refused until it has finished."""
+        with self.serial_lock:
+            busy = (self.walking_enabled or self.walk_pending is not None
+                    or self.current_activity == RobotActivity.RECOVERY
+                    or self.reid_started is not None)
+            if not busy:
+                self.reid_map = {}
+                self.reid_started = time.monotonic()
+        if busy:
+            self.get_logger().error(
+                "Refusing to re-identify legs while the robot is walking, starting, "
+                "recovering or already re-identifying.")
+            return False
+        self.get_logger().info(
+            f"Re-identifying legs: heartbeats paused for {REID_WINDOW_S:.1f} s so every "
+            "Pico announces itself again.")
+        return True
+
+    def service_reidentify(self):
+        """Finish a re-identification once its window has passed. Called every
+        control-loop pass. A leg that announced takes its fresh port; one that
+        did not keeps its old port unless another leg now claims that port.
+        Returns the new map when it finishes, else None."""
+        with self.serial_lock:
+            start = self.reid_started
+            if start is None or time.monotonic() - start < REID_WINDOW_S:
+                return None
+            fresh = dict(self.reid_map)
+            old = dict(self.port_by_leg)
+            claimed = {id(s) for s in fresh.values()}
+            new = dict(fresh)
+            for leg_id, s in old.items():
+                if leg_id not in new and id(s) not in claimed:
+                    new[leg_id] = s
+            self.port_by_leg = new
+            self.reid_started = None
+            self.reid_map = {}
+        for leg_id in LEG_ORDER:
+            name = LEG_NAMES[leg_id]
+            before, after = old.get(leg_id), new.get(leg_id)
+            if after is None:
+                self.get_logger().error(f"Re-identify: {name} did not announce and has no port.")
+            elif leg_id not in fresh:
+                self.get_logger().warn(
+                    f"Re-identify: {name} did not announce; keeping it on {after.port}.")
+            elif before is not after:
+                self.get_logger().info(
+                    f"Re-identify: {name} now on {after.port}"
+                    + (f" (was {before.port})." if before is not None else "."))
+            else:
+                self.get_logger().info(f"Re-identify: {name} confirmed on {after.port}.")
+        return new
+
+    def control_block(self):
+        """[manual_hold 0/1, re-identifying 0/1, seconds since a client was
+        heard *10 (-1 = never)] for the status message."""
+        with self.serial_lock:
+            hold = int(self.manual_hold)
+            reid = int(self.reid_started is not None)
+            seen = self.client_seen_t
+        age = -1 if seen is None else min(int((time.monotonic() - seen) * 10), 2 ** 31 - 1)
+        return [hold, reid, age]
+
+    def record_event_line(self, s, line):
+        """Adds a STALL / CONTACT / ABORTED line to the dashboard's event log.
+        Does not consume the line; the normal handlers still see it. ABORTED
+        carries no leg id, so its leg comes from the port it arrived on."""
+        kind = line.split(',', 1)[0].strip()
+        code = EVENT_KINDS.get(kind)
+        if code is None:
+            return
+        parts = line.split(',')
+        leg, joint = -1, -1
+        with self.serial_lock:
+            if kind == 'ABORTED':
+                for leg_id, port in self.port_by_leg.items():
+                    if port is s:
+                        leg = leg_id
+            else:
+                try:
+                    leg = int(parts[1])
+                except (IndexError, ValueError):
+                    leg = -1
+                joint = JOINT_CODES.get(parts[2].strip(), -1) if len(parts) > 2 else -1
+            self.events.append((int(time.time()), code,
+                                leg if leg in LEG_NAMES else -1, joint))
+
+    def events_block(self):
+        """1 + 4*EVENT_LOG_LEN ints: the count, then newest first
+        (unix time s, kind 1 STALL / 2 CONTACT / 3 ABORTED, leg id or -1,
+        joint 0 roll / 1 pitch / 2 knee or -1), zero-padded."""
+        with self.serial_lock:
+            evs = list(self.events)[::-1]
+        out = [len(evs)]
+        for i in range(EVENT_LOG_LEN):
+            out += list(evs[i]) if i < len(evs) else [0, 0, -1, -1]
+        return out
+
     def diagnostics_block(self):
         """Ints for the status message, appended after pack_mV:
 
@@ -1073,7 +1267,10 @@ class PiQuadrupedController(Node):
          has_fix, satellites, lat*1e7, lon*1e7, heading*10 (see nav_readout),
          power_valid, current_mA, voltage_mV (see power_readout; the 5 V rail),
          pack_mV (battery pack from the VBAT line, -1 = invalid or stale),
-         IMU / firmware / per-leg link, pose and tracking (see diagnostics_block)].
+         IMU / firmware / per-leg link, pose and tracking (see diagnostics_block),
+         waypoint distance dm, HDOP*100, vision ms, CPU temp*10, throttle flags
+         (see extra_readout), event log (see events_block),
+         manual hold, re-identifying, client age (see control_block)].
 
         Fields are only ever APPENDED, never inserted: stream_server reads each
         block by fixed index behind a length check, so an older dashboard against
@@ -1111,7 +1308,10 @@ class PiQuadrupedController(Node):
                     + list(self.nav_readout)
                     + list(self.power_readout)
                     + [int(self.pack_voltage_mv())]
-                    + self.diagnostics_block())
+                    + self.diagnostics_block()
+                    + [int(v) for v in self.extra_readout]
+                    + self.events_block()
+                    + self.control_block())
         self.homing_status_pub.publish(msg)
 
     def swing_steps(self, height_z):
@@ -1142,6 +1342,17 @@ class PiQuadrupedController(Node):
         # reads port_by_leg via active_legs() on another thread -- an
         # unguarded insert there is a "dict changed size during iteration".
         with self.serial_lock:
+            if self.reid_started is not None:
+                # Re-identifying: collect into the new map; port_by_leg keeps
+                # the old one until service_reidentify swaps them.
+                fresh = self.reid_map.get(leg_id)
+                if fresh is None:
+                    self.reid_map[leg_id] = s
+                elif fresh is not s:
+                    self.get_logger().error(
+                        f"Two Picos both claim {LEG_NAMES[leg_id]}: {fresh.port} and "
+                        f"{s.port}. Set a unique LEG_ID on each board before walking.")
+                return True
             claimed = self.port_by_leg.get(leg_id)
             if claimed is None:
                 self.port_by_leg[leg_id] = s
@@ -1480,6 +1691,9 @@ class PiQuadrupedController(Node):
                 now = time.monotonic()
                 loop_t = self.control_loop_t
                 loop_alive = loop_t is None or now - loop_t <= CONTROL_LOOP_STALE_S
+                # Paused on purpose while legs are re-identified, so the Picos
+                # time out and announce themselves again.
+                loop_alive = loop_alive and self.reid_started is None
                 if loop_alive and now - last_heartbeat >= HEARTBEAT_S:
                     last_heartbeat = now
                     with self.serial_lock:
@@ -1775,6 +1989,8 @@ def main():
     # stale and the loop falls back to a safe default.
     sensor_hub = SensorHub(imu=imu, gps=gps, compass=compass, power=power_monitor)
     sensor_hub.start()
+    # CPU temperature and throttling for the dashboard, on its own thread.
+    pi_health = PiHealth().start()
 
     controller = PiQuadrupedController()
     controller.avoider = avoider
@@ -1901,6 +2117,7 @@ def main():
                     snap_last_roll = controller.last_sent_roll
                     snap_last_stride = controller.last_sent_stride_scale
                     snap_avoid_enabled = controller.avoid_enabled
+                    snap_manual_hold = controller.manual_hold
                 
                 # imu_snapshot() is None when the last poll failed (imu.update()
                 # returned None) or the last good sample is stale -- either way
@@ -2053,6 +2270,14 @@ def main():
                             controller.avoid_stride_scale = 1.0
                 avoid_was_enabled = snap_avoid_enabled
 
+                # Manual hold-in-place: march in place, exactly as avoidance's
+                # BLOCKED state does (direction 0, stride 0). Applied last so
+                # nothing above can turn or move the robot while it is held.
+                # MANUAL only -- in AUTONOMOUS, nav Pause does this.
+                if snap_mode == RobotMode.MANUAL and snap_manual_hold:
+                    chosen_direction = 0
+                    stride_scale = 0.0
+
                 # What the robot would be told right now, walking or not --
                 # Go builds its first gait from this (engage_walking).
                 with controller.serial_lock:
@@ -2142,6 +2367,7 @@ def main():
                     last_power_check = current_time
 
                 for s, line in controller.read_pico_lines():
+                    controller.record_event_line(s, line)   # dashboard log only
                     if controller.register_leg_announcement(s, line):
                         continue
                     if controller.record_motor_currents(line):
@@ -2217,7 +2443,29 @@ def main():
                             audio_engine.play(os.path.join(WAV_DIR, "abort_sound.wav"))
                         controller.handle_recovery(line, s)
 
+                # Dashboard / app link watchdog and re-identify (see methods).
+                controller.check_client_link()
+                controller.service_reidentify()
+
                 if current_time - last_status_publish > 0.2:
+                    # Read-only extras for the dashboard (see extra_readout).
+                    wp_dist = None
+                    if fix_ok:
+                        wp_dist = nav_engine.distance_to_active(nav_s["lat"], nav_s["lon"])
+                    hdop = nav_s.get("hdop") if fix_ok else None
+                    vision_ms = None
+                    if avoider is not None and avoider.available:
+                        v_cost, v_age, v_ms = avoider.snapshot()
+                        if v_cost is not None and v_ms is not None and v_age <= 3.0:
+                            vision_ms = v_ms
+                    cpu_temp, throttle = pi_health.snapshot()
+                    controller.extra_readout = [
+                        int(round(wp_dist * 10)) if wp_dist is not None else -1,
+                        int(round(hdop * 100)) if hdop is not None else -1,
+                        int(round(vision_ms)) if vision_ms is not None else -1,
+                        int(round(cpu_temp * 10)) if cpu_temp is not None else -1,
+                        int(throttle) if throttle is not None else -1,
+                    ]
                     controller.publish_homing_status()
                     last_status_publish = current_time
                     if current_time - last_oled_refresh > 2.0:
@@ -2249,6 +2497,7 @@ def main():
         disp.shutdown("stopped")
         controller.close_hardware()
         sensor_hub.stop()
+        pi_health.stop()
         if avoider is not None:
             avoider.stop()
         if cam is not None:

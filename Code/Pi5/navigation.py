@@ -14,6 +14,9 @@ class GPSReader:
         self.lat, self.lon = 0.0, 0.0
         self.has_fix = False
         self.satellites = 0
+        # Horizontal dilution of precision from GGA field 8 (lower is better;
+        # under ~2 is good). None when the receiver has not reported one.
+        self.hdop = None
         self._rx = b''
         # monotonic time of the last GGA that carried a usable position. A GPS
         # that goes silent (unplugged, lost power) leaves has_fix / lat / lon
@@ -54,6 +57,10 @@ class GPSReader:
                     # so a lost fix clears the flag instead of leaving it stale.
                     self.has_fix = bool(parts[6]) and int(parts[6]) > 0
                     self.satellites = int(parts[7]) if parts[7] else 0
+                    try:
+                        self.hdop = float(parts[8]) if len(parts) > 8 and parts[8] else None
+                    except ValueError:
+                        self.hdop = None
 
                     # Latitude is part 2 / direction 3, longitude 4 / direction 5
                     if self.has_fix and parts[2] and parts[4]:
@@ -287,6 +294,20 @@ class Navigator:
             return self.wp_idx >= len(self.waypoints)
 
     # -- guidance ---------------------------------------------------------
+
+    def distance_to_active(self, curr_lat, curr_lon):
+        """Metres to the waypoint currently being driven to, or None when there
+        is none. Read-only, for display: unlike calculate_nav it never advances
+        the route, so it is safe to call in manual mode too."""
+        with self._lock:
+            if self.wp_idx >= len(self.waypoints):
+                return None
+            target_lat, target_lon = self.waypoints[self.wp_idx]
+        rad_lat1, rad_lat2 = math.radians(curr_lat), math.radians(target_lat)
+        d_lon = math.radians(target_lon - curr_lon)
+        acos_arg = (math.sin(rad_lat1) * math.sin(rad_lat2)
+                    + math.cos(rad_lat1) * math.cos(rad_lat2) * math.cos(d_lon))
+        return math.acos(max(-1.0, min(1.0, acos_arg))) * 6371000
 
     def calculate_nav(self, curr_lat, curr_lon, curr_head):
         """Bearing error and distance to the active waypoint, or None once the

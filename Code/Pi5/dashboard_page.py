@@ -417,6 +417,16 @@ _PAGE = """
             const url = currentlyDeactivated ? '/reactivate_leg' : '/deactivate_leg';
             fetch(url, {"method": 'POST', "headers": {'Content-Type': 'application/x-www-form-urlencoded'}, "body": 'leg=' + id});
         }
+        let manualHold = false;
+        function toggleHold() {
+            fetch('/manual_hold', {"method": 'POST', "headers": {'Content-Type': 'application/x-www-form-urlencoded'},
+                                   "body": 'on=' + (manualHold ? '0' : '1')});
+        }
+        function doReidentify() {
+            fetch('/reidentify', {"method": 'POST'}).then(r => r.json()).then(d => {
+                if (!d.ok) alert(d.error || 'Cannot re-identify legs now.');
+            });
+        }
         function toggleAvoid() {
             fetch('/toggle_avoid', {"method": 'POST'})
             .then(r => r.json())
@@ -495,6 +505,57 @@ _PAGE = """
             });
             document.getElementById('diagChip').innerText =
                 linked + '/4 LINKED' + (fwBad ? ' · FW MISMATCH' : '');
+            renderSystem(s);
+        }
+        // Read-only extras: s.cpu_temp_c, s.throttle_flags, s.vision_ms, s.hdop,
+        // s.wp_dist_m (null = no data), s.events [{time_unix, kind, leg, joint}].
+        function renderSystem(s) {
+            const has = v => v !== null && v !== undefined;
+            const put = (id, text, bad, warn) => {
+                const c = document.getElementById(id);
+                c.innerText = text;
+                c.classList.toggle('na', text === '--');
+                c.classList.toggle('bad', !!bad);
+                c.style.color = warn && !bad ? '#f0a020' : '';
+            };
+            put('dgCpu', has(s.cpu_temp_c) ? s.cpu_temp_c.toFixed(1) + '°C' : '--',
+                has(s.cpu_temp_c) && s.cpu_temp_c >= 80, has(s.cpu_temp_c) && s.cpu_temp_c >= 70);
+            let thr = '--', thrBad = false, thrWarn = false;
+            if (has(s.throttle_flags)) {
+                const f = s.throttle_flags, now = [], past = [];
+                if (f & 0x1) now.push('under-voltage');
+                if (f & 0x2) now.push('freq capped');
+                if (f & 0x4) now.push('throttled');
+                if (f & 0x8) now.push('temp limit');
+                if (f & 0x10000) past.push('under-voltage');
+                if (f & 0x40000) past.push('throttled');
+                thr = now.length ? now.join(', ') : (past.length ? 'earlier: ' + past.join(', ') : 'none');
+                thrBad = now.length > 0;
+                thrWarn = past.length > 0;
+            }
+            put('dgThrottle', thr, thrBad, thrWarn);
+            put('dgVision', has(s.vision_ms) ? s.vision_ms + 'ms' : '--');
+            put('dgHdop', has(s.hdop) ? s.hdop.toFixed(2) : '--', false, has(s.hdop) && s.hdop > 2);
+            put('dgWpDist', has(s.wp_dist_m) ? (s.wp_dist_m < 1000 ? s.wp_dist_m.toFixed(1) + 'm'
+                : (s.wp_dist_m / 1000).toFixed(2) + 'km') : '--');
+            const tbl = document.getElementById('dgEvents');
+            if (!tbl || !Array.isArray(s.events)) return;
+            while (tbl.rows.length > 1) tbl.deleteRow(1);
+            if (!s.events.length) {
+                const r = tbl.insertRow();
+                const c = r.insertCell(); c.innerText = 'none'; c.className = 'na';
+                r.insertCell(); r.insertCell();
+                return;
+            }
+            s.events.forEach(e => {
+                const r = tbl.insertRow();
+                const t = new Date(e.time_unix * 1000).toLocaleTimeString();
+                const c0 = r.insertCell();
+                c0.innerText = t + ' ' + String(e.kind || '?').toUpperCase();
+                if (e.kind === 'stall' || e.kind === 'aborted') c0.className = 'bad';
+                r.insertCell().innerText = e.leg || '--';
+                r.insertCell().innerText = e.joint || '--';
+            });
         }
         // g: {fix, sats, lat, lon, heading}; lat/lon null without a fix,
         // heading null without a compass. Heading is true north, filtered.
@@ -570,6 +631,13 @@ _PAGE = """
                 document.getElementById('pillHomed').classList.toggle('live', allHomed);
                 document.getElementById('pillStand').classList.toggle('live', s.standing === 1);
                 document.getElementById('pillWalk').classList.toggle('live', s.walking === 1);
+                manualHold = s.manual_hold === 1;
+                const holdBtn = document.getElementById('holdBtn');
+                holdBtn.classList.toggle('on', manualHold);
+                holdBtn.innerText = 'Hold in place: ' + (manualHold ? 'ON' : 'off');
+                const reidBtn = document.getElementById('reidBtn');
+                reidBtn.disabled = s.walking === 1 || s.reidentifying === 1;
+                reidBtn.innerText = s.reidentifying === 1 ? 'Re-identifying...' : 'Re-identify legs';
                 renderCurrents(s.currents);
                 renderDiag(s);
                 renderGps(s.gps);
@@ -809,6 +877,13 @@ _PAGE = """
                 <button class="apex-btn" onclick="sendDir(0)">&#9650; Fwd</button>
                 <button class="apex-btn" onclick="sendDir(45)">Right 45° &#9654;</button>
             </div>
+            <div class="btn-row mt-2">
+                <button id="holdBtn" class="apex-btn" onclick="toggleHold()">Hold in place: off</button>
+            </div>
+            <div class="readout-label mt-2" style="text-transform:none;letter-spacing:0">
+                Hold marches in place (manual mode; steering is ignored while on).
+                Driving manually, the robot stops and stands if this page or the app
+                stops reaching it for about 3 s.</div>
         </div>
 
         <div id="warnBanner">&#9888; Not every leg is homed &mdash; STAND and GO are disabled until you home all four.</div>
@@ -917,6 +992,12 @@ _PAGE = """
                 <button id="deact_RR" class="apex-btn" onclick="toggleLeg(2, false)">Deactivate RR</button>
                 <button id="deact_RL" class="apex-btn" onclick="toggleLeg(3, false)">Deactivate RL</button>
             </div>
+            <div class="btn-row mt-2">
+                <button id="reidBtn" class="apex-btn" onclick="doReidentify()">Re-identify legs</button>
+            </div>
+            <div class="readout-label mt-2" style="text-transform:none;letter-spacing:0">
+                Finds the four Picos again without power-cycling them (about 3 s;
+                refused while walking). The Pi log lists the result.</div>
         </div>
 
         <div class="apex-card">
@@ -935,7 +1016,12 @@ _PAGE = """
                         the version this controller expects, <b>old</b> if it is too old to
                         say -- a board missed in a reflash. <b>enc</b>: encoder decode
                         errors, should stay 0. <b>angles</b>: measured roll/pitch/knee.
-                        <b>error</b>: target minus measured, red over 10&deg;.</div>
+                        <b>error</b>: target minus measured, red over 10&deg;.
+                        <b>Pi CPU</b>: temperature, amber from 70&deg;C. <b>throttling</b>:
+                        the Pi firmware's under-voltage / throttle flags, now and since boot.
+                        <b>vision</b>: depth model time per frame. <b>GPS HDOP</b>: lower is
+                        better, under 2 is good. <b>Events</b>: the last 20 STALL, CONTACT
+                        and ABORTED reports, newest first.</div>
                     <button class="info-btn" onclick="toggleInfo('i_diag')"
                             style="align-self:flex-start;margin-bottom:.5rem;">i</button>
                     <table class="cur-table">
@@ -955,6 +1041,18 @@ _PAGE = """
                         <tr><td>FR</td><td id="dg_FR_ang">--</td><td id="dg_FR_err">--</td></tr>
                         <tr><td>RR</td><td id="dg_RR_ang">--</td><td id="dg_RR_err">--</td></tr>
                         <tr><td>RL</td><td id="dg_RL_ang">--</td><td id="dg_RL_err">--</td></tr>
+                    </table>
+                    <table class="cur-table">
+                        <tr><th>System</th><th></th></tr>
+                        <tr><td>Pi CPU</td><td id="dgCpu" class="na">--</td></tr>
+                        <tr><td>throttling</td><td id="dgThrottle" class="na">--</td></tr>
+                        <tr><td>vision</td><td id="dgVision" class="na">--</td></tr>
+                        <tr><td>GPS HDOP</td><td id="dgHdop" class="na">--</td></tr>
+                        <tr><td>next waypoint</td><td id="dgWpDist" class="na">--</td></tr>
+                    </table>
+                    <table class="cur-table" id="dgEvents">
+                        <tr><th>Events</th><th>leg</th><th>joint</th></tr>
+                        <tr><td class="na">none</td><td></td><td></td></tr>
                     </table>
                 </div>
             </div>

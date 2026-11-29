@@ -5,11 +5,275 @@ struct SystemsView: View {
     var body: some View {
         ApexScreen("Systems") {
             SensorsCard()
+            DiagnosticsCard()
             AvoidanceCard()
             HealthCard()
             CurrentsCard()
             DebugCard()
         }
+    }
+}
+
+/// Diagnostics from GET /api/state, matching the web dashboard's Diagnostics panel:
+/// IMU, per-leg link / firmware / encoder errors / angles / tracking error, Pi
+/// health, GPS precision, waypoint distance, vision time and the event log. Every
+/// value is optional, so an older Pi that does not send them just shows "--".
+@MainActor
+struct DiagnosticsCard: View {
+    @Environment(RobotStore.self) private var store
+
+    var body: some View {
+        let st = store.state
+        ApexCard("Diagnostics", info: """
+            IMU: live roll and pitch. Levelling expects roll + with the right side down and pitch + \
+            with the nose up; check both on a stand before walking. Link: time since that leg's Pico \
+            last sent anything (red over 1 s). Firmware: red if it is not the version the Pi expects, \
+            "old" if too old to say. Enc err: encoder decode errors, should stay 0. Angles and error \
+            are roll / pitch / knee in degrees; error is target minus measured. Events: the last 20 \
+            STALL, CONTACT and ABORTED reports, newest first.
+            """, chip: chipText(st), chipLive: chipIsLive(st)) {
+            if let st {
+                VStack(alignment: .leading, spacing: 14) {
+                    imuGroup(st.imu)
+                    legsGroup(st)
+                    systemGroup(st)
+                    eventsGroup(st.events)
+                }
+            } else {
+                Text(store.isConnected ? "Waiting for data..." : "Not connected.")
+                    .font(.system(size: 13))
+                    .foregroundStyle(Color.apexMuted)
+            }
+        }
+    }
+
+    // MARK: Chip
+
+    private func linkedCount(_ st: ApexState?) -> Int {
+        let legs = st?.legs ?? []
+        return legs.filter { isLinked($0) }.count
+    }
+
+    private func firmwareMismatch(_ st: ApexState?) -> Bool {
+        let legs = st?.legs ?? []
+        return legs.contains { isLinked($0) && $0.firmware_ok != true }
+    }
+
+    private func chipText(_ st: ApexState?) -> String {
+        guard let st, st.legs?.first?.link_age_ms != nil || st.imu != nil else { return "--" }
+        let base = "\(linkedCount(st))/4 LINKED"
+        return firmwareMismatch(st) ? base + " · FW" : base
+    }
+
+    private func chipIsLive(_ st: ApexState?) -> Bool {
+        linkedCount(st) == 4 && !firmwareMismatch(st)
+    }
+
+    // MARK: Groups
+
+    private func imuGroup(_ imu: ApexState.IMU?) -> some View {
+        let ok = imu?.valid == true
+        return group("IMU") {
+            row("Roll (+ right side down)", ok ? signed(imu?.roll_deg) : "--")
+            row("Pitch (+ nose up)", ok ? signed(imu?.pitch_deg) : "--")
+        }
+    }
+
+    private func legsGroup(_ st: ApexState) -> some View {
+        let legs = st.legs ?? []
+        return group("Legs") {
+            if legs.isEmpty {
+                note("No leg data.")
+            } else {
+                ForEach(legs.indices, id: \.self) { i in
+                    legBlock(legs[i], fallbackName: "Leg \(i)")
+                    if i < legs.count - 1 { Divider().overlay(Color.apexLine) }
+                }
+            }
+        }
+    }
+
+    private func legBlock(_ l: ApexState.StateLeg, fallbackName: String) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            HStack {
+                Text(l.name ?? fallbackName)
+                    .font(.system(size: 13, weight: .bold, design: .monospaced))
+                    .foregroundStyle(Color.apexText)
+                Spacer()
+                Text(linkText(l))
+                    .font(.system(size: 12, design: .monospaced))
+                    .foregroundStyle(isLinked(l) ? Color.apexText : Color.apexBad)
+            }
+            row("firmware", firmwareText(l), color: firmwareColor(l))
+            row("enc err", whole(l.encoder_errors),
+                color: (l.encoder_errors ?? 0) > 0 ? Color.apexBad : Color.apexText)
+            row("angles", triple(l.angles_deg))
+            row("error", triple(l.tracking_error_deg), color: trackingColor(l.tracking_error_deg))
+        }
+    }
+
+    private func systemGroup(_ st: ApexState) -> some View {
+        group("System") {
+            row("Pi CPU", temperatureText(st.pi?.cpu_temp_c), color: temperatureColor(st.pi?.cpu_temp_c))
+            row("Throttling", throttleText(st.pi), color: throttleColor(st.pi))
+            row("Vision", st.avoidance?.inference_ms.map { "\(Int($0.rounded())) ms" } ?? "--")
+            row("GPS HDOP", st.gps?.hdop.map { String(format: "%.2f", $0) } ?? "--")
+            row("Next waypoint", distanceText(st.navigation?.distance_to_waypoint_m))
+        }
+    }
+
+    private func eventsGroup(_ events: [ApexState.LogEvent]?) -> some View {
+        let list = events ?? []
+        return group("Events (newest first)") {
+            if list.isEmpty {
+                note(events == nil ? "Not reported by this Pi." : "None.")
+            } else {
+                ForEach(list.indices, id: \.self) { i in
+                    eventRow(list[i])
+                }
+            }
+        }
+    }
+
+    private func eventRow(_ e: ApexState.LogEvent) -> some View {
+        let kind = (e.kind ?? "?").uppercased()
+        let bad = e.kind == "stall" || e.kind == "aborted"
+        return HStack(spacing: 8) {
+            Text(eventTime(e.time_unix)).foregroundStyle(Color.apexMuted)
+            Text(kind).foregroundStyle(bad ? Color.apexBad : Color.apexAmber)
+            Spacer(minLength: 4)
+            Text((e.leg ?? "--") + " " + (e.joint ?? "")).foregroundStyle(Color.apexText)
+        }
+        .font(.system(size: 12, design: .monospaced))
+    }
+
+    // MARK: Pieces (same look as SensorsCard)
+
+    private func group<C: View>(_ title: String, @ViewBuilder _ content: () -> C) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(title.uppercased())
+                .font(.system(size: 11, weight: .bold))
+                .tracking(1)
+                .foregroundStyle(Color.apexMuted)
+            VStack(alignment: .leading, spacing: 6) { content() }
+                .padding(10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color.apexWell, in: RoundedRectangle(cornerRadius: 8))
+                .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Color.apexLine, lineWidth: 1))
+        }
+    }
+
+    private func row(_ label: String, _ value: String, color: Color = Color.apexText) -> some View {
+        HStack(alignment: .firstTextBaseline) {
+            Text(label)
+                .foregroundStyle(Color.apexMuted)
+            Spacer(minLength: 12)
+            Text(value)
+                .foregroundStyle(value == "--" ? Color.apexMuted : color)
+                .multilineTextAlignment(.trailing)
+        }
+        .font(.system(size: 13, design: .monospaced))
+    }
+
+    private func note(_ text: String) -> some View {
+        Text(text)
+            .font(.system(size: 12))
+            .foregroundStyle(Color.apexMuted)
+            .fixedSize(horizontal: false, vertical: true)
+    }
+
+    // MARK: Formatting
+
+    private func isLinked(_ l: ApexState.StateLeg) -> Bool {
+        guard let age = l.link_age_ms else { return false }
+        return age <= 1000
+    }
+
+    private func linkText(_ l: ApexState.StateLeg) -> String {
+        guard let age = l.link_age_ms else { return "never heard" }
+        if age < 10000 { return "\(Int(age.rounded())) ms" }
+        return "\(Int((age / 1000).rounded())) s ago"
+    }
+
+    private func firmwareText(_ l: ApexState.StateLeg) -> String {
+        if let fw = l.firmware { return String(Int(fw.rounded())) }
+        return isLinked(l) ? "old" : "--"
+    }
+
+    private func firmwareColor(_ l: ApexState.StateLeg) -> Color {
+        guard isLinked(l) else { return Color.apexText }
+        return l.firmware_ok == true ? Color.apexText : Color.apexBad
+    }
+
+    private func trackingColor(_ j: ApexState.Joints?) -> Color {
+        guard let j else { return Color.apexText }
+        let worst = max(abs(j.roll ?? 0), abs(j.pitch ?? 0), abs(j.knee ?? 0))
+        return worst > 10 ? Color.apexBad : Color.apexText
+    }
+
+    private func signed(_ v: Double?) -> String {
+        guard let v else { return "--" }
+        return String(format: "%+.1f°", v)
+    }
+
+    private func whole(_ v: Double?) -> String {
+        guard let v else { return "--" }
+        return String(Int(v.rounded()))
+    }
+
+    private func triple(_ j: ApexState.Joints?) -> String {
+        guard let j, let r = j.roll, let p = j.pitch, let k = j.knee else { return "--" }
+        return String(format: "%.1f / %.1f / %.1f", r, p, k)
+    }
+
+    private func temperatureText(_ t: Double?) -> String {
+        guard let t else { return "--" }
+        return String(format: "%.1f °C", t)
+    }
+
+    private func temperatureColor(_ t: Double?) -> Color {
+        guard let t else { return Color.apexText }
+        if t >= 80 { return Color.apexBad }
+        if t >= 70 { return Color.apexAmber }
+        return Color.apexText
+    }
+
+    private func throttleText(_ p: ApexState.PiHealth?) -> String {
+        guard let p, p.throttle_flags != nil else { return "--" }
+        var now: [String] = []
+        if p.under_voltage_now == true { now.append("under-voltage") }
+        if p.freq_capped_now == true { now.append("freq capped") }
+        if p.throttled_now == true { now.append("throttled") }
+        if p.soft_temp_limit_now == true { now.append("temp limit") }
+        if !now.isEmpty { return now.joined(separator: ", ") }
+        var past: [String] = []
+        if p.under_voltage_since_boot == true { past.append("under-voltage") }
+        if p.throttled_since_boot == true { past.append("throttled") }
+        if !past.isEmpty { return "earlier: " + past.joined(separator: ", ") }
+        return "none"
+    }
+
+    private func throttleColor(_ p: ApexState.PiHealth?) -> Color {
+        guard let p else { return Color.apexText }
+        if p.under_voltage_now == true || p.freq_capped_now == true
+            || p.throttled_now == true || p.soft_temp_limit_now == true {
+            return Color.apexBad
+        }
+        if p.under_voltage_since_boot == true || p.throttled_since_boot == true {
+            return Color.apexAmber
+        }
+        return Color.apexText
+    }
+
+    private func distanceText(_ m: Double?) -> String {
+        guard let m else { return "--" }
+        if m < 1000 { return String(format: "%.1f m", m) }
+        return String(format: "%.2f km", m / 1000)
+    }
+
+    private func eventTime(_ t: Double?) -> String {
+        guard let t else { return "--:--:--" }
+        return Date(timeIntervalSince1970: t).formatted(date: .omitted, time: .standard)
     }
 }
 
@@ -189,6 +453,14 @@ struct DebugCard: View {
                     .disabled(!store.isConnected)
                 }
             }
+            // Re-identify legs: the Pi finds the four Picos again without a power
+            // cycle (about 3 s). The Pi refuses it while walking.
+            let reid = store.state?.robot?.reidentifying == true
+            Button(reid ? "Re-identifying..." : "Re-identify legs") {
+                store.reidentifyLegs()
+            }
+            .apexButton(.normal)
+            .disabled(!store.isConnected || s.isWalking || reid)
         }
     }
 }

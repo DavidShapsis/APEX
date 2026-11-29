@@ -58,7 +58,8 @@ the Pi directly with no level shifter — measure SDA/SCL to GND before wiring a
 different GPS module, since a 5 V pull‑up would damage the Pi's GPIO.
 
 Each Pico talks on its GP0 (TX) / GP1 (RX); cross them (Pi TX → Pico RX) and
-share a ground. Which corner a Pico drives comes from its `LEG_ID` announcement,
+share a ground (on PCB V1 that means a separate ground wire from J39, because
+the UART connector J42 has no GND pin -- see *Leg boards* below). Which corner a Pico drives comes from its `LEG_ID` announcement,
 not from which UART it is on.
 
 ### `/boot/firmware/config.txt` (on the Pi host, not in the container)
@@ -184,6 +185,15 @@ and a 5 V supply would also drive GP16 at 5 V, which the Pico can't take.
 net (both MCP3208s, the level shifters) is fed from one Pico's 3V3 output
 (J44 pin 5). R65 would also join the other Pico's 3V3 output (J46 pin 5) to it,
 putting the two Picos' regulators in parallel.
+
+**The UART connector J42 has no ground pin** (it carries TX, RX, TX2, RX2 only).
+Until a PCB revision adds one, the UART cable to the Pi must also carry a ground
+wire, taken from **J39**, the 2-pin GND header. Without a shared ground the UART
+signals have no reference and the link is unreliable at best.
+
+**The fan connectors J13 and J38 are on unfused B+**: they take the pack
+directly, not through the board's fuses. Each fan lead has an **external inline
+fuse**; keep it in place.
 
 ### Each `IS` line (24 total, 6 per leg)
 

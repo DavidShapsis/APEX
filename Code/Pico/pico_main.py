@@ -34,7 +34,7 @@ LEG_ID = 0
 # for bench sessions where you want to stay in the REPL; set it back to True
 # before the robot carries its own weight.
 ENABLE_WATCHDOG = True
-WATCHDOG_MS = 2000          # rp2 accepts 1000..8388
+WATCHDOG_MS = 2000          # inside the watchdog's range on RP2350 (and RP2040)
 
 # Pi-link timeout. The Pi sends a 2-byte heartbeat (HEARTBEAT_MARKER) every
 # 200 ms whenever it is not sending a frame. If nothing valid arrives for this

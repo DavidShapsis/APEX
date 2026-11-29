@@ -36,9 +36,9 @@ Team does not offer.
 
 | Tab      | Contents |
 |----------|----------|
-| Drive    | Status pills (including PACK battery volts), banners (including low/critical battery), live MJPEG feed (corner button for full screen with controls), Snapshot and Record buttons that save to Photos, steering, Home x4 (disabled while the robot is standing or walking) / Stand / Go / Stop |
+| Drive    | Status pills (including PACK battery volts), banners (including low/critical battery), live MJPEG feed (corner button for full screen with controls), Snapshot and Record buttons that save to Photos, steering, Home x4 (disabled while the robot is standing or walking) / Stand / Go / Stop, Hold in place (march in place; manual mode) |
 | Navigate | Robot GPS, route map (opens on the robot; Fit centers on it; Track follows it and rotates the map to its compass heading; tap to add waypoints), NAV MODE Start / Pause / Stop, route editor |
-| Systems  | Sensor Readout (from `/api/state`: battery pack volts and per-cell, INA226 Pi 5 V rail current/voltage/power, GPS, subsystems, robot, navigation, legs), obstacle avoidance, subsystem health, motor currents, leg deactivation. `/api/state` now also carries IMU roll/pitch and, per leg, link age, Pico firmware version, joint angles, tracking error and encoder errors; the app does not show those yet -- the web dashboard's Diagnostics panel does |
+| Systems  | Sensor Readout (from `/api/state`: battery pack volts and per-cell, INA226 Pi 5 V rail current/voltage/power, GPS, subsystems, robot, navigation, legs), obstacle avoidance, subsystem health, motor currents, leg deactivation and Re-identify legs, and a **Diagnostics** card matching the web dashboard's panel: live IMU roll/pitch; per leg, time since its Pico was last heard, firmware version (red if it is not the version the Pi expects, "old" if too old to report one), encoder errors, joint angles and tracking error; Pi CPU temperature and throttling, vision inference time, GPS HDOP, distance to the next waypoint; and the last 20 STALL / CONTACT / ABORTED events. Against an older Pi that does not send these, the card shows "--" |
 | Settings | Robot address (default `apex.local`), connection details, icon toggle (A.P.E.X. logo or robot render), open web dashboard in your browser |
 
 ## Files
