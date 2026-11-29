@@ -35,6 +35,7 @@ Code/
 │   ├── audio.py               speaker alerts (+ *.wav sounds)
 │   ├── .env.example           template for the gitignored .env (speaker MAC)
 │   ├── single_leg_test.py     one-leg test, no ROS needed
+│   ├── system_sim.py          software-in-the-loop sim: real Pico firmware x4 + real Pi controller on simulated hardware
 │   ├── test_pi_quadruped.py   unit tests
 │   ├── stream_tester.py       camera bench script
 │   ├── requirements.txt       pip dependencies
@@ -66,17 +67,24 @@ The Pi sends gait data over UART to each Pico using a binary protocol:
 - **Start:** `0xAA 0xAA`
 - **Home leg:** `0xAB 0xAB` -- zero this leg's encoders to the current physical pose, no payload
 - **Stop leg:** `0xAC 0xAC` -- cut motor holding torque, keep encoder tracking, no payload
-- **Payload:** one frame of 16-byte steps (`struct.pack('ffff', roll, pitch, knee, is_swing)`): a 20-step gait cycle, or a 41-entry Stand/Go ramp (`RAMP_STEPS + 1`). The Pico rejects frames longer than 48 steps
+- **Heartbeat:** `0xAD 0xAD` -- "the Pi is alive", no payload, changes nothing. Sent to every leg every 200 ms whenever no frame is being sent, and only while `pi5_main`'s control loop is running. A Pico that hears nothing valid for 1 s stops stepping a cyclic gait and holds its pose until a new frame arrives
+- **Payload:** one frame of 16-byte steps (`struct.pack('ffff', roll, pitch, knee, is_swing)`): a 26-step gait cycle (`GAIT_STEPS`), or a 41-entry Stand/Go ramp (`RAMP_STEPS + 1`). The Pico rejects frames longer than 48 steps
 - **End (cycle):** `0xFF × 16` -- Pico loops the buffer indefinitely (the walking gait)
 - **End (one-shot):** `0xFE × 16` -- Pico holds the final step (startup/recovery ramps)
+
+A Pico that has not been homed since it powered up drops every motion frame and replies `NOTHOMED,<id>`: its angles are measured from wherever it booted, so a frame would drive the leg somewhere meaningless. A frame is always written to the wire whole and drained before the next one starts, even when a recovery is staged part-way through it.
  
-Each Pico steps through the gait buffer at 90 ms per step (`STEP_TICK_MS`, set by the 188:1 knee's 180 deg/s free speed), so a 20-step cycle takes 1.8 s and the robot walks at about 7.8 cm/s. It's a **crawl gait, one leg airborne at a time** (25% swing / 75% stance duty factor) rather than a trot -- the four legs are phase-offset by `[0, N/2, 3N/4, N/4]`, giving lift order FL → RR → FR → RL, with three feet always planted. Each Pico also announces `LEG,<id>` over UART until it's identified, and reports asynchronously:
+Each Pico steps through the gait buffer at 90 ms per step (`STEP_TICK_MS`, set by the 188:1 knee's 180 deg/s free speed), so a 26-step cycle takes 2.34 s and the robot walks at about 5.3 cm/s. It's a **crawl gait, one leg airborne at a time** rather than a trot, lifting in the order FL → RR → FR → RL with three feet always planted. The phase offsets are uneven on purpose (`ik_and_gait.phase_offsets`, see [Gait](#gait)). Each Pico also announces `LEG,<id>,<homed 0/1>` over UART until it's identified (and again whenever the Pi link drops, so a restarted Pi can find it), and reports asynchronously:
 
 - `HOMED,<id>` -- homing done
 - `ABORTED,<angles>` -- leg stopped, Pi runs recovery; preceded by `STALL,<id>,<joint>` (jammed joint) or `CONTACT,<id>,<joint>` (early touchdown) saying why
 - `ADCFAULT,<id>` -- the current-sense ADC reads as dead; that leg has no touchdown check
 - `CUR,<id>,<roll R>,<roll L>,<pitch R>,<pitch L>,<knee R>,<knee L>` -- motor currents in mA every 200 ms, `-1` for a dead channel
 - `VBAT,<id>,<mV>` -- battery pack voltage, every 200 ms alongside `CUR`, only from Picos whose CH6 has the divider (one per board; a grounded CH6 reads below `VBAT_PRESENT_V` and sends nothing). 8-sample average, smoothed; `-1` if the ADC reads as dead
+- `POS,<id>,<roll>,<pitch>,<knee>,<encoder errors>,<homed 0/1>,<fw version>,<roll err>,<pitch err>,<knee err>` -- measured joint angles in degrees every 200 ms, plus the firmware version (`FW_VERSION`, which must equal `EXPECTED_PICO_FW` in `pi5_main.py`) and each joint's tracking error (target minus measured), for the dashboard's Diagnostics panel. Stand ramps from these, and a `homed` of 0 from a leg the Pi believed homed means that Pico reset: the Pi stops the walk and parks the other three at the stand pose. A `homed` of 1 from a leg the Pi does not know as homed means the Pi restarted; it keeps that zero
+- `PILOST,<id>` -- the Pico heard nothing from the Pi for 1 s and dropped its walking gait
+- `NOTHOMED,<id>` -- the Pico dropped a motion frame because it is not homed
+- `FAULT,<id>` -- the Pico's main loop raised an exception; it has zeroed its PWMs and is restarting (with `ENABLE_WATCHDOG`)
  
 ---
  
@@ -94,18 +102,18 @@ Segment lengths (cm): `a = 9.65` (abductor), `b = 26.84` (thigh), `c = 24.37` (s
  
 ## Gait
  
-The gait path is a 20-step cycle, one leg airborne at a time (25% of the cycle) so three feet are always planted:
+The gait is a 26-step cycle (`GAIT_STEPS`) with a 5-sample swing (`SWING_STEPS`), one leg airborne at a time so three feet are always planted. Both numbers are set in one place, `inverse_kinematics/ik_and_gait.py`, which `pi5_main`, `quadruped_sim` and `system_sim` all read. The 5-sample swing keeps the 188:1 knee at ~60% of its free speed, which leaves torque in hand on loaded knees. 26 steps gives each diagonal crossing 3 ticks, enough by the friction check below even while turning. 24 steps is a little faster (5.8 cm/s) but only passes that check walking straight -- try it once the robot has walked on the real floor; 20 steps with a 4-sample swing (swing 0.20) walks 6.9 cm/s with the knee at ~71%.
  
-- **Swing phase** (first 25% of the cycle): a true half-ellipse -- the foot sweeps forward and up together as matched cos/sin of the same angle, easing into liftoff and touchdown instead of slamming into them
-- **Stance phase** (remaining 75%): the foot travels backward at constant velocity (deliberately linear, not elliptical, so all three planted feet move at the same rate and don't scrub against the ground)
-- **Body shift**: the body leans toward the diagonally-opposite hip just before each lift, to keep the centre of mass off the edge of the support triangle (ramped from 2 cm to 4 cm as a turn tightens)
-- **IMU levelling**: differential per-leg foot-height correction from roll/pitch, not a common offset
+- **Swing phase** (the first 5 samples of each leg's cycle): a true half-ellipse -- the foot sweeps forward and up together as matched cos/sin of the same angle, easing into liftoff and touchdown instead of slamming into them
+- **Stance phase** (the remaining 21 samples): the foot travels backward at constant velocity (deliberately linear, not elliptical, so all three planted feet move at the same rate and don't scrub against the ground)
+- **Body shift**: while a leg is up the body leans toward the diagonally-opposite hip, to keep the centre of mass off the edge of the support triangle (2 cm, ramped to 4 cm as a turn tightens). FL→RR and FR→RL are diagonal pairs, so between them the lean has to cross the diagonal, and it can only do that with all four feet down; RR→FR and RL→FL are not, so the lean passes beside the body during the swings and needs no four-feet-down time. `phase_offsets` therefore gives all the four-feet-down time to the two crossings (3 ticks each at 26 steps), and `body_shift_profile` moves the lean in straight lines between those points instead of jumping. Checked between ticks in `system_sim.py gait`: the body centre is never outside the feet actually on the ground (the old even 20-step spacing had it outside 60–78 ms per cycle), the margin stays above 2.4 cm straight through spin, and the largest one-tick lean change falls from 4–8 cm to 1.3–2.7 cm. The friction check asks whether the body can physically make each lean move in the time it is given with 0.5 g of foot grip (an assumption): at 26 steps it can, straight and turning
+- **IMU levelling**: differential per-leg foot-height correction, not a common offset, driven by an integrating controller: every 0.2 s 15% of the measured roll/pitch is added to a running correction, so it keeps growing until the body reads level (feeding the raw tilt back proportionally left ~62% of a slope uncorrected). If the correction sits at its limit for 3 s with more than 4° of tilt still in the same direction -- what an inverted IMU axis looks like -- levelling switches itself off until restart
  
 ### Steering
  
 A **body twist**, not stride differencing. `build_gait()` takes a forward stride and a yaw-per-cycle; each planted foot arcs about the body centre (`body_twist_xy_path`), its neutral hip position rotated `± yaw/2` across the stroke, so the four feet phased together rotate the body -- the hip-roll joint carrying the lateral part of each arc. `yaw == 0` is the straight gait, unchanged term for term.
  
-`pi5_main` maps the turn command (+ = right; a dashboard control or the GPS heading error) to a yaw rate plus a forward stride that tapers to zero by 90°, so a ±90° command spins in place while a smaller heading error arcs and still advances. On the dashboard the **LEFT / RIGHT** buttons send ±45° (a moderate arc at about half stride) and the slider spans the full −90°…+90°, its ends being a spin in place; the slider tracks the buttons so it always shows the active command. `quadruped_sim.py --report` checks the straight gait *and* a turn sweep: a full spin is ~13°/cycle (~7.3°/s, a 90° turn in ~12 s) with the stability margin, joint rate, and one-leg-airborne crawl all holding.
+`pi5_main` maps the turn command (+ = right; a dashboard control or the GPS heading error) to a yaw rate plus a forward stride that tapers to zero by 90°, so a ±90° command spins in place while a smaller heading error arcs and still advances. On the dashboard the **LEFT / RIGHT** buttons send ±45° (a moderate arc at about half stride) and the slider spans the full −90°…+90°, its ends being a spin in place; the slider tracks the buttons so it always shows the active command. `quadruped_sim.py --report` checks the straight gait *and* a turn sweep: a full spin is ~12.3°/cycle (~5.3°/s, a 90° turn in ~17 s) with the stability margin, joint rate, and one-leg-airborne crawl all holding.
  
 Before any of this runs, the robot must be homed, stood up, and started from the web dashboard -- see `ENGINEERING_NOTES.md` for that flow.
  
@@ -145,7 +153,7 @@ Camera-only, using a **pretrained** monocular depth model (Depth-Anything-V2-Sma
  
 That row-relative comparison is the important detail. On flat ground the distance to the ground at image row `r` goes as `1/(r - horizon)`, so depth ramps smoothly from far at the top of the frame to near at the bottom — a single absolute threshold flags the ground itself as an obstacle. An upright object instead occupies rows that would otherwise show ground far away, so it stands out sharply against its own row. A uniform slope shifts a whole row together and is correctly ignored.
  
-It runs on its own worker thread at 1–3 fps on the Pi 5 CPU, which is ample — the crawl gait only moves at ~7.8 cm/s. No AI accelerator needed.
+It runs on its own worker thread at 1–3 fps on the Pi 5 CPU, which is ample — the crawl gait only moves at ~5.3 cm/s. No AI accelerator needed.
  
 The planner is a committed state machine, not a per-frame reaction:
  
@@ -178,7 +186,7 @@ Then toggle **AVOIDANCE** on the dashboard. While it is on, the video feed is ov
  
 ## Dashboard
  
-Open `http://<pi-ip>:5000`. Top to bottom: live camera feed, **Steering** (direction readout, LEFT / FWD / RIGHT, the −90…+90 slider), **Startup** (Home ×4 → STAND → GO → STOP), **Navigation** (collapsible GPS routing + obstacle avoidance), then **Debug** per-leg deactivation, and a collapsed **Motor Currents** panel at the bottom: all 12 motors as right-side / left-side driver current (`R A/L A`), `--` for a leg not reporting. Each card's wordy explanation is tucked behind a small **i** button. STAND and GO stay disabled, with a warning banner, until all four legs are homed; status pills up top show homed count / standing / walking.
+Open `http://<pi-ip>:5000`. Top to bottom: live camera feed, **Steering** (direction readout, LEFT / FWD / RIGHT, the −90…+90 slider), **Startup** (Home ×4 → STAND → GO → STOP), **Navigation** (collapsible GPS routing + obstacle avoidance), then **Debug** per-leg deactivation, a collapsed **Diagnostics** panel (live IMU roll/pitch for the sign check; per leg, time since its Pico was last heard, its firmware version -- red if it is not the version `pi5_main` expects, *old* if too old to report one -- encoder errors, measured joint angles and tracking error), and a collapsed **Motor Currents** panel at the bottom: all 12 motors as right-side / left-side driver current (`R A/L A`), `--` for a leg not reporting. Each card's wordy explanation is tucked behind a small **i** button. STAND and GO stay disabled, with a warning banner, until all four legs are homed, and the Home buttons are disabled while the robot is standing or walking (the controller refuses Home then as well). STAND ramps each leg from the position its Pico last reported, so pressing it again while standing, or after STOP has let the legs sag, is a small move rather than a slam. GO returns at once: it ramps into the gait built from the live steering/stride command and the walk starts when the ramp finishes, unless STOP, STAND or a recovery cancels it first. Status pills up top show homed count / standing / walking.
  
 The **Navigation** card holds two collapsible sections, both closed on load. *GPS Waypoints & Routing* opens with a live readout — current position, true-north heading with its compass point, and satellite count, showing *no fix* / *no compass* when either is missing — then the NAV MODE master toggle, a waypoint editor (one latitude box and one longitude box per point — paste a Google Maps "lat, lng" coordinate string into either box and it splits across both — ▲/▼ to reorder, × to remove, **+ Add point**, **Send route** — nothing reaches the robot until pressed), and a **Start / Pause / Stop** transport row greyed out by state: Start runs the route from the first point, Pause holds position without advancing, Stop returns to manual and rewinds. NAV MODE and Start are refused until at least one waypoint has been sent — the toggle greys out and reads *add a waypoint first* — and the controller rejects the switch to autonomous the same way, so a lost or spoofed message can't put the robot in nav mode with nowhere to go. On reaching the last point the robot holds position. *Obstacle Avoidance* has the avoidance toggle and its live state readout.
  
@@ -188,7 +196,13 @@ The markup lives in one place — `dashboard_page.py`, a plain string with no im
 
 ## Motor Stall Protection
 
-A jammed joint is now caught in software: `JointController` latches a stall when the PID has been saturated for 1.5 s with neither the error falling nor the encoder turning, zeroes that joint's PWM, and raises the existing `ABORTED` path so the Pi runs its recovery. Before this the joint simply held 100% duty until something burned out.
+A jammed joint is caught in software: `JointController` zeroes that joint's PWM and raises the existing `ABORTED` path, so the Pi runs its recovery. Before this the joint simply held 100% duty until something burned out.
+
+The only thing that counts as progress is the encoder turning 5° (more than belt stretch and gearbox backlash allow against a jam). Time at full duty with the shaft still is *accumulated*, and counts back down at an eighth of that rate while the output is not saturated; the stall latches at 1.5 s net. That matters while walking: the gait target sweeps back past a jammed joint every stride, so depending on where it jams, a knee may be at full duty for only a quarter of each stride. An earlier detector that reset on any fall in the error never fired while walking (1 of 8 jam points in `system_sim.py stall`). This one catches 7 of 8 on the 26-step gait, with no false trip in 30 s of simulated straight walking, arcing and spinning; the one it misses leaves the motor at full duty for ~15% of the stride, about the heat of normal walking. **Bench-check it** by holding a knee during a walk on the stand (`STALL`, then `ABORTED`). If it ever trips during normal walking, go back to a quarter (`dt >> 2` in `_update_stall`).
+
+**PID deadband.** Inside 1° of the target the output is 0. With `kp = 0.8` the output used to jump straight to 80% at the edge of that band, and a loaded joint limit-cycled on it: a standing knee sagged to the edge, got the kick, fell back inside, and repeated ~36 times a second (`system_sim.py hold`). The output now ramps from 0 at 1° to the full PID value at 1.5° (`DEADBAND_RAMP_DEG`), so a loaded joint settles at a steady duty instead -- ~1.1° of sag on a standing knee in simulation. Walking tracking was unchanged and time at full duty fell from 11% to 9% (measured on the 24-step gait; 8% at 26).
+
+Encoder edges are counted in a hard interrupt (`hard=True`), so a garbage-collection pause can no longer drop counts. Invalid transitions are counted, reported to the Pi in the `POS` line, and logged; the count should stay at 0.
 
 ---
 
@@ -202,4 +216,4 @@ The code is split by job:
 - `current_sense.py` -- `CurrentSense`, one joint: zeroed at boot with the motors off, smoothed (the 1 kHz PWM chops the signal), reported per side and summed, and flagged invalid if it reads full scale (a dead ADC).
 - `contact_detect.py` -- `TouchdownDetector`. It assumes a normal gait, upright, so a sustained current spike while a leg should be in the air means its foot touched down early. It ignores the first 40 ms after liftoff and needs the spike to last 10 ms. These are absolute times, unchanged by the 90 ms tick; the slower 188:1 knee may need a longer blank, and the thresholds are still uncalibrated. It does not tell a touchdown from walking into something.
 
-On a detected touchdown the Pico sends `CONTACT` then `ABORTED`, the same recovery path the foot sensor (FSR) used to drive. The FSR itself is gone; its pin is now the ADC's data line. The thresholds (`TOUCHDOWN_AMPS` in `pico_main.py`) are uncalibrated placeholders. See `ENGINEERING_NOTES.md` for calibration and the open items.
+On a detected touchdown the Pico sends `CONTACT` then `ABORTED`, the same recovery path the foot sensor (FSR) used to drive. The FSR itself is gone; its pin is now the ADC's data line. **The abort ships disabled** (`TOUCHDOWN_AMPS` all `None` in `pico_main.py`): the old uncalibrated 3.0 A placeholders tripped on the first swing in simulation, because the PID is at full duty for any error over ~1.25° and a normal swing draws close to stall current. Calibrate it on the stand -- log each joint's current with the foot swinging in the air, then pressed down mid-swing, and set the threshold between the two. See `ENGINEERING_NOTES.md`.

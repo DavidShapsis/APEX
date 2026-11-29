@@ -5,11 +5,17 @@ import threading
 from flask import Flask, Response, request, jsonify
 import rclpy
 from rclpy.node import Node
-from std_msgs.msg import Int32, Int32MultiArray, Float32MultiArray, Bool
+from std_msgs.msg import Int32, Int32MultiArray, Float64MultiArray, Bool
 
 import dashboard_page
 
 LEG_NAMES = ['FL', 'FR', 'RR', 'RL']
+
+
+def _empty_leg_diag():
+    """Per-leg diagnostics before the controller has reported any."""
+    return {'age_ms': None, 'fw': None, 'pose': None, 'track_err': None,
+            'enc_errors': None}
 
 class RobodogStreamer(Node):
     def __init__(self, host='0.0.0.0', port=5000):
@@ -25,8 +31,10 @@ class RobodogStreamer(Node):
         self.stop_pub = self.create_publisher(Bool, '/apex/homing/cmd_stop', 10)
         self.deactivate_leg_pub = self.create_publisher(Int32, '/apex/homing/cmd_deactivate_leg', 10)
         self.reactivate_leg_pub = self.create_publisher(Int32, '/apex/homing/cmd_reactivate_leg', 10)
+        # Float64: float32 rounds a latitude near 40 deg to ~0.4 m. Must match
+        # the subscriber in pi5_main.py.
         self.waypoints_pub = self.create_publisher(
-            Float32MultiArray, '/apex/navigation/waypoints', 10)
+            Float64MultiArray, '/apex/navigation/waypoints', 10)
         self.nav_cmd_pub = self.create_publisher(
             Int32, '/apex/navigation/nav_cmd', 10)
         self.homing_status_sub = self.create_subscription(
@@ -65,6 +73,9 @@ class RobodogStreamer(Node):
             'gps': {'fix': 0, 'sats': 0, 'lat': None, 'lon': None, 'heading': None},
             'power': {'valid': 0, 'amps': None, 'volts': None},
             'pack_volts': None,
+            'imu': {'valid': 0, 'roll': None, 'pitch': None},
+            'pico_fw_expected': None,
+            'legs_diag': [_empty_leg_diag() for _ in range(4)],
         }
 
         self.app.add_url_rule('/video_feed', 'video_feed', self.video_feed)
@@ -102,6 +113,9 @@ class RobodogStreamer(Node):
                 'gps': {'fix': 0, 'sats': 0, 'lat': None, 'lon': None, 'heading': None},
                 'power': {'valid': 0, 'amps': None, 'volts': None},
                 'pack_volts': None,
+                'imu': {'valid': 0, 'roll': None, 'pitch': None},
+                'pico_fw_expected': None,
+                'legs_diag': [_empty_leg_diag() for _ in range(4)],
             }
             if len(data) >= 15:
                 status.update({
@@ -147,6 +161,26 @@ class RobodogStreamer(Node):
             if len(data) >= 53:
                 # Battery pack mV from the VBAT line; -1 = invalid or stale.
                 status['pack_volts'] = data[52] / 1000.0 if data[52] >= 0 else None
+            if len(data) >= 56:
+                # IMU roll/pitch in tenths of a degree (see diagnostics_block).
+                v, r10, p10 = data[53:56]
+                status['imu'] = {'valid': v,
+                                 'roll': r10 / 10.0 if v else None,
+                                 'pitch': p10 / 10.0 if v else None}
+            if len(data) >= 97:
+                status['pico_fw_expected'] = data[56]
+                legs = []
+                for i in range(4):
+                    b = data[57 + i * 10:67 + i * 10]
+                    age, fw, flags = b[0], b[1], b[2]
+                    legs.append({
+                        'age_ms': age if age >= 0 else None,
+                        'fw': fw if fw >= 0 else None,
+                        'pose': [x / 10.0 for x in b[3:6]] if flags & 1 else None,
+                        'track_err': [x / 10.0 for x in b[6:9]] if flags & 2 else None,
+                        'enc_errors': b[9],
+                    })
+                status['legs_diag'] = legs
             self.homing_status = status
 
     def index(self):
@@ -300,6 +334,9 @@ class RobodogStreamer(Node):
         cur += [-1] * (24 - len(cur))
         homed = list(s.get('homed') or [0, 0, 0, 0])
         deact = list(s.get('deactivated') or [0, 0, 0, 0])
+        diag = list(s.get('legs_diag') or [])
+        diag += [_empty_leg_diag()] * (4 - len(diag))
+        fw_expected = s.get('pico_fw_expected')
         legs = []
         for i, name in enumerate(LEG_NAMES):
             legs.append({
@@ -313,6 +350,17 @@ class RobodogStreamer(Node):
                             'left': ma(cur[i * 6 + j * 2 + 1])}
                     for j, joint in enumerate(self.JOINT_NAMES)
                 },
+                # null where the leg has not reported it.
+                'link_age_ms': diag[i]['age_ms'],
+                'firmware': diag[i]['fw'],
+                'firmware_ok': (diag[i]['fw'] == fw_expected
+                                if diag[i]['fw'] is not None and fw_expected is not None
+                                else None),
+                'angles_deg': (dict(zip(self.JOINT_NAMES, diag[i]['pose']))
+                               if diag[i]['pose'] else None),
+                'tracking_error_deg': (dict(zip(self.JOINT_NAMES, diag[i]['track_err']))
+                                       if diag[i]['track_err'] else None),
+                'encoder_errors': diag[i]['enc_errors'],
             })
 
         mask = s.get('health', 0x3F)
@@ -364,6 +412,12 @@ class RobodogStreamer(Node):
                 'mask': mask,
             },
             'gps': gps,
+            'imu': {
+                'valid': bool((s.get('imu') or {}).get('valid')),
+                'roll_deg': (s.get('imu') or {}).get('roll'),     # + = right side down
+                'pitch_deg': (s.get('imu') or {}).get('pitch'),   # + = nose up (if mounted right)
+            },
+            'pico_firmware_expected': fw_expected,
             'power': power,
             'navigation': {
                 'autonomous': s.get('nav_mode') == 1,
@@ -420,7 +474,7 @@ class RobodogStreamer(Node):
             clean.append([lat, lon])
             flat += [lat, lon]
         self.waypoints = clean
-        msg = Float32MultiArray()
+        msg = Float64MultiArray()
         msg.data = flat
         self.waypoints_pub.publish(msg)
         return jsonify({"ok": True, "count": len(clean)})

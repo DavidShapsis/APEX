@@ -61,9 +61,15 @@ MODEL_URL = ("https://huggingface.co/onnx-community/depth-anything-v2-small"
 
 # Inference resolution. MUST be a multiple of 14 (the model's patch size).
 # 266 runs at roughly 1-3 fps on the Pi 5 CPU, which is ample: the crawl gait
-# moves one leg at a time at ~7.8 cm/s, so the scene barely changes between
+# moves one leg at a time at ~5.3 cm/s, so the scene barely changes between
 # frames. 518 is native and sharper but several times slower.
 INPUT_SIZE = 266
+
+# Depth Anything V2 outputs relative INVERSE depth: larger = nearer. Everything
+# downstream assumes that after normalisation 1.0 is nearest. A model with the
+# opposite convention needs this set to False; it is a property of the model,
+# so it is fixed here rather than guessed per frame (see DepthEstimator.infer).
+DEPTH_NEAR_IS_LARGE = True
 
 # ImageNet normalisation, from the model's own preprocessor_config.json.
 _MEAN = np.array([0.485, 0.456, 0.406], np.float32)
@@ -290,6 +296,9 @@ class DepthEstimator:
         self.input_name = self.session.get_inputs()[0].name
         self.output_name = self.session.get_outputs()[0].name
         self.input_size = input_size
+        # Recent results of the bottom-nearer-than-top check (see infer).
+        self._sign_votes = []
+        self._sign_warned = False
 
     def _preprocess(self, bgr):
         rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
@@ -310,12 +319,27 @@ class DepthEstimator:
             peak = depth.max()
             if peak > 1e-6:
                 depth /= peak
-            # Sanity flip. The model's sign convention is fixed, but a bad
-            # export or a future model swap would silently invert every
-            # decision, so cross-check against the fact that the bottom of the
-            # frame is always nearer than the top on a ground-facing camera.
-            if depth[int(h * 0.85):].mean() < depth[:int(h * 0.15)].mean():
+            if not DEPTH_NEAR_IS_LARGE:
                 depth = 1.0 - depth
+            # Sign check, WARNING ONLY. This used to flip the map whenever the
+            # bottom of the frame read farther than the top -- but that is
+            # exactly what an obstacle filling the upper frame looks like, so
+            # the frame that most needed avoiding was the one turned inside
+            # out (obstacle read as far, open ground as near). A wrong model
+            # convention fails the check on nearly every frame; a real scene
+            # only now and then. So count, and only say something when it is
+            # persistent.
+            self._sign_votes.append(
+                depth[int(h * 0.85):].mean() < depth[:int(h * 0.15)].mean())
+            if len(self._sign_votes) > 60:
+                self._sign_votes.pop(0)
+            if (not self._sign_warned and len(self._sign_votes) == 60
+                    and sum(self._sign_votes) >= 54):
+                self._sign_warned = True
+                print("[VISION] the depth map reads the bottom of the frame as "
+                      "farther than the top in 90% of the last 60 frames. Either "
+                      "the camera is not facing the ground ahead, or this model's "
+                      "convention is inverted: check DEPTH_NEAR_IS_LARGE.")
             return depth
         except Exception:
             return None
@@ -486,8 +510,8 @@ class AvoidancePlanner:
         if cost is None or not fresh:
             # Fail open, not closed. A dead camera should leave the robot
             # walking exactly as it does with avoidance switched off, not halt
-            # it in a field -- the FSR/ABORTED recovery path is still the
-            # backstop for actually hitting something.
+            # it in a field -- the current-sense touchdown / ABORTED recovery
+            # path is still the backstop for actually hitting something.
             self.reset()
             return Decision(desired_deg, 1.0, AvoidState.OFF,
                             "no fresh costmap", fresh=False)
@@ -954,6 +978,10 @@ if __name__ == "__main__":
     elif "--live" in args:
         idx = args.index("--live")
         device = args[idx + 1] if len(args) > idx + 1 else 0
+        # "--live 0" arrives as the string "0", which OpenCV treats as a file
+        # name; a camera index has to be an int. Paths stay strings.
+        if isinstance(device, str) and device.isdigit():
+            device = int(device)
         _live(device)
     else:
         print("planner self-test (no model, no camera):")

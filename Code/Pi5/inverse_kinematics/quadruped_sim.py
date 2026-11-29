@@ -45,7 +45,10 @@ STRIDE_LENGTH  = 10.0
 STAND_HEIGHT   = 36.0
 SWING_HEIGHT   = 5.0    # height1: lift above neutral during swing
 STANCE_PUSH    = 0.0    # height2: 0 so all planted feet share one ground plane
-SWING_FRACTION = 0.25   # 0.25 -> one leg airborne, three planted
+# Gait timing from ik_and_gait (the single source pi5_main also uses).
+GAIT_STEPS     = G.GAIT_STEPS
+SWING_STEPS    = G.SWING_STEPS
+SWING_FRACTION = SWING_STEPS / GAIT_STEPS
 
 # --- Steering: body-twist, matching pi5_main.py ---
 # DIRECTION_CMD is the turn command in degrees: 0 straight, +90 hard right,
@@ -138,11 +141,13 @@ def build_gait():
     turn_frac = abs(yaw_deg) / MAX_YAW_PER_CYCLE if MAX_YAW_PER_CYCLE else 0.0
     body_shift_cm = BODY_SHIFT_CM + (TURN_BODY_SHIFT_CM - BODY_SHIFT_CM) * turn_frac
 
-    n = 20
-    offsets = G.phase_offsets(n)
-    path_gen.update_params(0.0, STAND_HEIGHT, STRIDE_LENGTH, SWING_HEIGHT,
-                           STANCE_PUSH, 0, swing_fraction=SWING_FRACTION)
-    swing_steps = [i for i, s in enumerate(path_gen.gait_xy_path) if s[3]]
+    n = GAIT_STEPS
+    offsets = G.phase_offsets(n, SWING_STEPS)
+    ref = G.body_twist_xy_path(G.HIP_POSITIONS[LEG_FL], G.LEG_SIGN_X[LEG_FL],
+                               G.LEG_SIGN_Y[LEG_FL], num_steps=n,
+                               swing_fraction=SWING_FRACTION,
+                               center_height_z=STAND_HEIGHT, swing_height=SWING_HEIGHT)
+    swing_steps = [i for i, s in enumerate(ref) if s[3]]
     shift = G.body_shift_profile(swing_steps, offsets, n, body_shift_cm)
     dz = G.attitude_height_offsets(SIM_ROLL_DEG, SIM_PITCH_DEG,
                                    gain=ATTITUDE_GAIN, limit_cm=ATTITUDE_LIMIT_CM)

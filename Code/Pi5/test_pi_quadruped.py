@@ -156,6 +156,94 @@ class TestPi5QuadrupedSoftware(unittest.TestCase):
         finally:
             controller.close_hardware()
 
+    @patch('serial.Serial')
+    def test_home_refused_while_up(self, mock_serial):
+        """Homing zeroes a leg's encoders where it is, so it is refused while
+        the robot is standing or walking and accepted once it is stopped."""
+        port = MagicMock()
+        mock_serial.return_value = port
+        controller = PiQuadrupedController()
+        try:
+            controller.port_by_leg[0] = port
+            controller.standing = True
+            controller.request_home_leg(0)
+            time.sleep(0.1)
+            self.assertNotIn((b'\xAB\xAB',), [c.args for c in port.write.call_args_list],
+                             "Home must be refused while the robot is standing.")
+            controller.standing = False
+            controller.request_home_leg(0)
+            time.sleep(0.1)
+            port.write.assert_any_call(b'\xAB\xAB')
+        finally:
+            controller.close_hardware()
+
+    @patch('serial.Serial')
+    def test_go_uses_live_command_and_stop_cancels_it(self, mock_serial):
+        """Go returns at once (no sleep inside a ROS callback), starts from the
+        control loop's current command rather than a gait built at boot, and
+        a Stop during its ramp cancels the walk before it starts."""
+        mock_serial.return_value = MagicMock()
+        controller = PiQuadrupedController()
+        try:
+            for leg in controller.homed:
+                controller.homed[leg] = True
+            controller.standing = True
+            controller.cmd_direction = 0
+            controller.cmd_stride_scale = 0.0          # e.g. avoidance BLOCKED
+            t0 = time.monotonic()
+            self.assertTrue(controller.engage_walking())
+            self.assertLess(time.monotonic() - t0, 1.0, "Go must not block for its ramp.")
+            self.assertIsNotNone(controller.walk_pending)
+            self.assertFalse(controller.walking_enabled)
+            self.assertEqual(controller.last_sent_stride_scale, 0.0,
+                             "Go must start from the live command, not full stride.")
+            controller.request_stop()
+            self.assertIsNone(controller.walk_pending)
+            self.assertFalse(controller.walking_enabled)
+        finally:
+            controller.close_hardware()
+
+    @patch('serial.Serial')
+    def test_pos_line_diagnostics(self, mock_serial):
+        """POS lines carry the firmware version and tracking error; older
+        firmware without them still parses; the status block reports them."""
+        mock_serial.return_value = MagicMock()
+        controller = PiQuadrupedController()
+        try:
+            from pi5_main import EXPECTED_PICO_FW
+            self.assertTrue(controller.record_leg_pose(
+                f"POS,0,-15.55,44.44,85.11,0,1,{EXPECTED_PICO_FW},0.4,-1.2,2.0"))
+            self.assertEqual(controller.leg_fw[0], EXPECTED_PICO_FW)
+            self.assertEqual(controller.leg_track_err[0], (0.4, -1.2, 2.0))
+            self.assertTrue(controller.record_leg_pose("POS,2,1.0,2.0,3.0,3,1"))
+            self.assertEqual(controller.leg_fw[2], -1)
+            self.assertIsNone(controller.leg_track_err[2])
+
+            block = controller.diagnostics_block()
+            self.assertEqual(len(block), 4 + 4 * 10)
+            self.assertEqual(block[3], EXPECTED_PICO_FW)
+            fl = block[4:14]
+            self.assertEqual(fl[1], EXPECTED_PICO_FW)
+            self.assertEqual(fl[2], 3, "fresh pose and tracking error")
+            self.assertEqual(fl[3:6], [-156, 444, 851])
+            self.assertEqual(fl[6:9], [4, -12, 20])
+            rr = block[24:34]
+            self.assertEqual(rr[1], -1)
+            self.assertEqual(rr[2], 1, "fresh pose, no tracking error")
+            self.assertEqual(rr[9], 3)
+
+            # The <homed> flag is still reconciled, with the current firmware
+            # version (no version warning involved): a Pico that reset ...
+            controller.homed[1] = True
+            controller.record_leg_pose(f"POS,1,0,0,0,0,0,{EXPECTED_PICO_FW},0,0,0")
+            self.assertFalse(controller.homed[1], "a reset Pico must be un-homed")
+            # ... and one that kept its zero across a Pi restart.
+            controller.homed[3] = False
+            controller.record_leg_pose(f"POS,3,0,0,0,0,1,{EXPECTED_PICO_FW},0,0,0")
+            self.assertTrue(controller.homed[3], "a still-homed Pico keeps its zero")
+        finally:
+            controller.close_hardware()
+
 if __name__ == '__main__':
     print("Executing standalone headless validation suite...")
     unittest.main()

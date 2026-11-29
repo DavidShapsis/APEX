@@ -41,6 +41,12 @@ class GPSReader:
             line = raw.decode('ascii', errors='replace')
             if 'GGA' not in line:
                 continue
+            if not self.nmea_checksum_ok(line):
+                # A dropped or corrupted byte on the UART can still leave a
+                # plausible-looking GGA -- a truncated latitude, or two
+                # sentences spliced together. Without the check that parsed
+                # as a real position.
+                continue
             try:
                 parts = line.split(',')
                 if len(parts) > 7:
@@ -58,6 +64,27 @@ class GPSReader:
             except Exception:
                 pass
         return updated
+
+    @staticmethod
+    def nmea_checksum_ok(line):
+        """True if `line` is '$<body>*<hh>' and hh is the XOR of every
+        character of <body>, as every NMEA 0183 sentence carries. Leading
+        noise before the '$' and trailing whitespace are ignored."""
+        start = line.find('$')
+        star = line.rfind('*')
+        if start == -1 or star <= start:
+            return False
+        given = line[star + 1:star + 3]
+        if len(given) != 2:
+            return False
+        try:
+            expected = int(given, 16)
+        except ValueError:
+            return False
+        calc = 0
+        for ch in line[start + 1:star]:
+            calc ^= ord(ch)
+        return calc == expected
 
     def convert_to_decimal(self, raw_value, direction):
         if not raw_value or not direction:

@@ -136,7 +136,37 @@ class MockRobot:
                 'gps': self.fake_gps(),
                 # Set to None to preview the 'Pack --' state.
                 'pack_volts': 11.84,
+                'imu': self.fake_imu(),
+                'pico_fw_expected': 20261129,
+                'legs_diag': self.fake_diag(),
             }
+
+    def fake_imu(self):
+        t = time.time()
+        return {'valid': 1, 'roll': round(2.0 * math.sin(t / 3), 1),
+                'pitch': round(-1.5 * math.cos(t / 4), 1)}
+
+    def fake_diag(self):
+        """FL and FR healthy, RR on the wrong firmware, RL never heard from --
+        every state the Diagnostics panel can show."""
+        t = time.time()
+        out = []
+        for leg in range(4):
+            if leg == 3:
+                out.append({'age_ms': None, 'fw': None, 'pose': None,
+                            'track_err': None, 'enc_errors': None})
+                continue
+            wobble = math.sin(t * 2 + leg)
+            out.append({
+                'age_ms': int(40 + 150 * abs(wobble)),
+                'fw': 20261129 if leg != 2 else 20261101,
+                'pose': [round(-15.6 + wobble, 1), round(44.4 + 2 * wobble, 1),
+                         round(85.1 - 3 * wobble, 1)],
+                'track_err': [round(0.3 * wobble, 1), round(-0.8 * wobble, 1),
+                              round(1.2 * wobble, 1)],
+                'enc_errors': 0,
+            })
+        return out
 
     def fake_gps(self):
         """A fix that drifts slowly, with a heading that sweeps round."""

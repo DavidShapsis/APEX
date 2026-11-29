@@ -5,6 +5,7 @@ Single-leg test harness for Apex robot dog.
 - One Pico connected on a single UART port
 - Webcam stream to browser at http://<pi-ip>:5000
 - Web UI for direction control and gait tuning
+- HOME / START / RELAX: nothing moves until the leg is homed and started
 - No IMU, GPS, audio, or ROS dependencies
 """
  
@@ -16,7 +17,8 @@ import struct
 import cv2
 from flask import Flask, Response, request, jsonify
  
-from inverse_kinematics.ik_and_gait import InverseKinematics, GaitPath, GaitIK, RecoveryPath
+from inverse_kinematics.ik_and_gait import (InverseKinematics, GaitPath, GaitIK, RecoveryPath,
+                                           HOME_POSE, cartesian_ramp)
  
 # ─────────────────────────────────────────────
 # CONFIG — edit these to match your hardware
@@ -37,6 +39,13 @@ DEFAULT_HEIGHT1    = 5.0
 # stance phase, so a downward push commands them to different depths and they
 # cannot all reach flat ground. Kept consistent here so the rig matches.
 DEFAULT_HEIGHT2    = 0.0
+# Must match STEP_TICK_MS in Pico/pico_main.py; times START's ramp.
+STEP_TICK_S        = 0.090
+# Cartesian ramp from where the leg is into the gait's first step. steps + 1
+# entries are sent; the Pico accepts up to 48.
+RAMP_STEPS         = 40
+# A POS report older than this is not trusted as "where the leg is now".
+POSE_MAX_AGE_S     = 1.0
 # ─────────────────────────────────────────────
  
  
@@ -67,6 +76,11 @@ class SingleLegController:
         self.recovery_job = None        # (recovery_gait,) pending recovery
         self.is_running   = True
         self.is_recovery  = False
+        self.command_queue = []         # 2-byte markers (HOME, RELAX) for the worker
+        self.homed         = False      # set by the Pico's HOMED, cleared if it resets
+        self.walking       = False      # the cyclic gait is playing
+        self.walk_pending  = None       # monotonic deadline while START's ramp plays
+        self.leg_pose      = None       # (monotonic time, (roll, pitch, knee)) from POS
  
         # Live tuning params (readable from web UI)
         self.direction     = 0          # degrees, -180..180
@@ -114,12 +128,18 @@ class SingleLegController:
             lateral_roll_offset=self.lateral_offset + lateral_stride
         )
         new_angles = self.gait_processor.get_gait_ik()
- 
+
+        # Only a leg that is already walking gets the new gait straight away.
+        # Before START it is just remembered: the Pico refuses motion until the
+        # leg is homed, and the leg must be ramped into the gait's first step,
+        # never jumped there.
         with self.serial_lock:
-            self.gait_queue = new_angles
- 
+            self.all_angles = new_angles
+            if self.walking:
+                self.gait_queue = (new_angles, True)
+
         return new_angles
- 
+
     def queue_recovery(self, abort_line):
         """Parse ABORTED message from Pico and queue a recovery path."""
         try:
@@ -135,95 +155,159 @@ class SingleLegController:
                 self.is_recovery  = True
                 self.recovery_job = recovery_gait
                 self.gait_queue   = None
+                self.walking      = False   # holds after recovery; START resumes
+                self.walk_pending = None
             print(f"[RECOVERY] Queued recovery from ({start_x:.1f}, {start_y:.1f}, {start_z:.1f})")
         except Exception as e:
             print(f"[RECOVERY] Parse error: {e}")
  
+    # ── Commands from the web page ────────────────────────────────────────────
+
+    def home(self):
+        """Zero the leg's encoders where it physically is. Place the leg in the
+        home pose by hand first (roll 90, pitch 0, knee 180)."""
+        with self.serial_lock:
+            if self.walking or self.walk_pending is not None or self.is_recovery:
+                return "Refused: press RELAX first -- homing a moving leg gives a wrong zero."
+            self.command_queue.append(b'\xAB\xAB')
+        return "HOME sent -- waiting for the Pico's HOMED"
+
+    def start(self):
+        """Ramp from where the leg is into the gait's first step, then walk."""
+        now = time.monotonic()
+        with self.serial_lock:
+            if not self.homed:
+                return "Refused: HOME the leg first."
+            if self.walking or self.walk_pending is not None or self.is_recovery:
+                return "Already running."
+            pose = self.leg_pose
+            gait = self.all_angles
+        fresh = pose is not None and now - pose[0] <= POSE_MAX_AGE_S
+        start = pose[1] if fresh else HOME_POSE
+        ramp = cartesian_ramp(self.ik_engine, start, gait[0], steps=RAMP_STEPS)
+        with self.serial_lock:
+            self.gait_queue = (ramp, False)
+            self.walk_pending = time.monotonic() + RAMP_STEPS * STEP_TICK_S + 0.2
+        return f"START: ramping into the gait ({RAMP_STEPS * STEP_TICK_S:.1f} s)"
+
+    def relax(self):
+        """Stop walking and cut holding torque. The Pico keeps its zero."""
+        with self.serial_lock:
+            self.walking = False
+            self.walk_pending = None
+            self.gait_queue = None
+            self.command_queue.append(b'\xAC\xAC')
+        return "RELAX sent -- motor drive off, homing kept"
+
     # ── Background serial worker ───────────────────────────────────────────────
- 
+
     def _serial_worker(self):
         local_gait = None
- 
+        cycle = True
+        last_heartbeat = 0.0
+
         while self.is_running:
             # --- Grab state under lock, release immediately ---
             pending_recovery = None
+            command = None
             with self.serial_lock:
                 if self.is_recovery and self.recovery_job is not None:
                     pending_recovery  = self.recovery_job
                     self.recovery_job = None
+                elif self.command_queue:
+                    command = self.command_queue.pop(0)
                 elif self.gait_queue is not None:
-                    local_gait      = self.gait_queue
+                    local_gait, cycle = self.gait_queue
                     self.gait_queue = None
- 
+                elif (self.walk_pending is not None and not self.is_recovery
+                        and time.monotonic() >= self.walk_pending):
+                    # START's ramp has played out: begin the cyclic gait.
+                    local_gait, cycle = self.all_angles, True
+                    self.walk_pending = None
+                    self.walking = True
+
+            if self.ser is None or not self.ser.is_open:
+                if pending_recovery is not None:
+                    with self.serial_lock:
+                        self.is_recovery = False
+                local_gait = None
+                time.sleep(0.1)
+                continue
+
+            # --- HOME / RELAX marker (lock NOT held) ---
+            if command is not None:
+                try:
+                    self.ser.reset_output_buffer()
+                    self.ser.write(command)
+                    self.ser.flush()
+                except Exception as e:
+                    print(f"[SERIAL] Command error: {e}")
+                continue
+
             # --- Recovery transmission (lock NOT held) ---
             if pending_recovery is not None:
-                if self.ser and self.ser.is_open:
-                    try:
-                        self.ser.reset_output_buffer()
-                        self.ser.write(b'\xAA\xAA')
-                        for step in pending_recovery:
-                            packed = struct.pack('ffff', float(step[0]), float(step[1]),
-                                                         float(step[2]), float(step[3]))
-                            self.ser.write(packed)
-                            time.sleep(0.01)
-                        self.ser.write(self.oneshot_end_marker)
-                        print("[RECOVERY] Transmission complete")
-                    except Exception as e:
-                        print(f"[RECOVERY] Serial error: {e}")
- 
+                try:
+                    self.ser.reset_output_buffer()
+                    self.ser.write(b'\xAA\xAA')
+                    for step in pending_recovery:
+                        packed = struct.pack('ffff', float(step[0]), float(step[1]),
+                                                     float(step[2]), float(step[3]))
+                        self.ser.write(packed)
+                        time.sleep(0.01)
+                    self.ser.write(self.oneshot_end_marker)
+                    self.ser.flush()
+                    print("[RECOVERY] Transmission complete")
+                except Exception as e:
+                    print(f"[RECOVERY] Serial error: {e}")
+
                 with self.serial_lock:
                     self.is_recovery = False
                 local_gait = None
                 continue
- 
+
             if local_gait is None:
+                # Heartbeat. The Pico firmware stops a cyclic gait and holds
+                # position if it hears nothing from the Pi for 1 s, so an idle
+                # link has to say it is alive. Sent only between frames, from
+                # this one thread, so it can never land inside a frame.
+                now = time.monotonic()
+                if now - last_heartbeat >= 0.2:
+                    last_heartbeat = now
+                    try:
+                        self.ser.write(b'\xAD\xAD')
+                    except Exception as e:
+                        print(f"[SERIAL] Heartbeat error: {e}")
                 time.sleep(0.005)
                 continue
- 
-            if self.ser is None or not self.ser.is_open:
-                time.sleep(0.1)
-                continue
- 
-            # --- Normal gait transmission ---
+
+            # --- Gait or ramp transmission ---
+            # Always sent whole. Breaking off part-way (the old recovery check)
+            # left the tail and end marker in the output buffer for the next
+            # reset_output_buffer() to discard, stranding the Pico mid-frame --
+            # the same failure fixed in pi5_main's worker.
             try:
                 self.ser.reset_output_buffer()
                 self.ser.write(b'\xAA\xAA')
+                for step in local_gait:
+                    packed = struct.pack('ffff', float(step[0]), float(step[1]),
+                                                 float(step[2]), float(step[3]))
+                    self.ser.write(packed)
+                    time.sleep(0.001)
+                self.ser.write(self.end_marker if cycle else self.oneshot_end_marker)
+                # Wait for the wire, so the next frame's reset_output_buffer()
+                # cannot cut this one's tail off.
+                self.ser.flush()
             except Exception as e:
                 print(f"[SERIAL] Write error: {e}")
-                continue
- 
-            aborted = False
-            for step in local_gait:
-                with self.serial_lock:
-                    if self.is_recovery:
-                        aborted = True
-                        break
-                packed = struct.pack('ffff', float(step[0]), float(step[1]),
-                                             float(step[2]), float(step[3]))
-                try:
-                    self.ser.write(packed)
-                except Exception as e:
-                    print(f"[SERIAL] Step write error: {e}")
-                time.sleep(0.001)
- 
-            if aborted:
-                local_gait = None
-                continue
- 
-            try:
-                self.ser.write(self.end_marker)
-            except Exception as e:
-                print(f"[SERIAL] End marker error: {e}")
 
             # The Pico cycles the buffer itself, so one clean frame is enough.
-            # Re-broadcasting would flush this frame mid-flight on the next pass
-            # (~20ms loop vs ~29.3ms wire time) and it would never arrive whole.
             local_gait = None
- 
+            last_heartbeat = time.monotonic()
+
     # ── Inbound serial reader (runs in its own thread) ─────────────────────────
- 
+
     def _serial_reader(self):
-        """Reads ABORTED messages back from the Pico."""
+        """Reads the Pico's lines: HOMED, POS, ABORTED and the fault reports."""
         while self.is_running:
             if self.ser and self.ser.is_open and self.ser.in_waiting > 0:
                 try:
@@ -231,10 +315,43 @@ class SingleLegController:
                     if line.startswith("ABORTED"):
                         print(f"[ABORT] Received: {line}")
                         self.queue_recovery(line)
+                    elif line.startswith("HOMED,"):
+                        with self.serial_lock:
+                            self.homed = True
+                        print("[HOME] Leg homed. Press START to ramp into the gait.")
+                    elif line.startswith("POS,"):
+                        self._record_pose(line)
+                    elif line.startswith(("STALL,", "CONTACT,", "NOTHOMED,", "PILOST,", "FAULT,")):
+                        print(f"[PICO] {line}")
                 except Exception as e:
                     print(f"[SERIAL] Read error: {e}")
             time.sleep(0.005)
- 
+
+    def _record_pose(self, line):
+        """Stores 'POS,<leg>,<roll>,<pitch>,<knee>,<enc errors>,<homed>'."""
+        parts = line.split(',')
+        try:
+            pose = (float(parts[2]), float(parts[3]), float(parts[4]))
+            pico_homed = bool(int(parts[6])) if len(parts) > 6 else None
+        except (IndexError, ValueError):
+            return
+        with self.serial_lock:
+            self.leg_pose = (time.monotonic(), pose)
+            lost = pico_homed is False and self.homed
+            if lost:
+                # The Pico reset: its zero is gone, and it refuses motion
+                # frames until it is homed again. Match that here.
+                self.homed = False
+                self.walking = False
+                self.walk_pending = None
+                self.gait_queue = None
+            elif pico_homed is True and not self.homed:
+                # This script restarted while the Pico kept its zero.
+                self.homed = True
+        if lost:
+            print("[HOME] The Pico reset and lost its home position. Place the leg "
+                  "and press HOME again.")
+
     def start_reader(self):
         threading.Thread(target=self._serial_reader, daemon=True).start()
  
@@ -395,6 +512,20 @@ def make_app(controller: SingleLegController, camera: Camera) -> Flask:
  
             <img src="/video_feed" alt="camera feed">
  
+            <!-- Setup panel -->
+            <div class="panel">
+                <h3>SETUP</h3>
+                <p style="font-size:0.7rem;color:#888;margin-bottom:10px">
+                    Place the leg in the home pose by hand (roll 90&deg;, pitch 0&deg;,
+                    knee 180&deg;), press HOME, then START. RELAX cuts motor drive.
+                </p>
+                <div class="dir-grid">
+                    <button class="btn" onclick="cmd('/home')">HOME</button>
+                    <button class="btn" onclick="cmd('/start')">START</button>
+                    <button class="btn stop" onclick="cmd('/relax')">RELAX</button>
+                </div>
+            </div>
+
             <!-- Direction panel -->
             <div class="panel">
                 <h3>DIRECTION</h3>
@@ -451,6 +582,12 @@ def make_app(controller: SingleLegController, camera: Camera) -> Flask:
                     document.getElementById('status').innerText = msg;
                 }
  
+                function cmd(path) {
+                    fetch(path, {method: 'POST'})
+                        .then(r => r.json()).then(d => status(d.msg))
+                        .catch(() => status('no response'));
+                }
+
                 function post(endpoint, params) {
                     clearTimeout(debounce);
                     debounce = setTimeout(() => {
@@ -516,6 +653,18 @@ def make_app(controller: SingleLegController, camera: Camera) -> Flask:
         except Exception as e:
             return jsonify({"msg": f"ERROR: {e}"}), 400
  
+    @app.route('/home', methods=['POST'])
+    def home():
+        return jsonify({"msg": controller.home()})
+
+    @app.route('/start', methods=['POST'])
+    def start():
+        return jsonify({"msg": controller.start()})
+
+    @app.route('/relax', methods=['POST'])
+    def relax():
+        return jsonify({"msg": controller.relax()})
+
     return app
  
  
@@ -534,9 +683,10 @@ def main():
     camera = Camera(CAMERA_INDEX)
     threading.Thread(target=camera.update_loop, daemon=True).start()
  
-    # Send initial gait
+    # Nothing is sent until the leg is homed and STARTed from the web page.
     controller.regenerate_gait()
-    print(f"[GAIT] Initial gait queued — {len(controller.all_angles)} steps")
+    print(f"[GAIT] Gait ready ({len(controller.all_angles)} steps). Place the leg in the "
+          "home pose (roll 90, pitch 0, knee 180), press HOME, then START.")
     print(f"[WEB]  Control panel → http://<pi-ip>:{FLASK_PORT}/")
  
     app = make_app(controller, camera)

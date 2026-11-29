@@ -51,13 +51,82 @@ LEG_SIGN_X = {leg: (-1.0 if leg in LEFT_LEGS else 1.0) for leg in LEG_ORDER}
 LEG_SIGN_Y = {leg: (-1.0 if leg in FRONT_LEGS else 1.0) for leg in LEG_ORDER}
 
 
-def phase_offsets(num_steps):
-    """Per-leg phase offsets, indexed by leg id.
+# --- Gait timing: the one place these are set --------------------------------
+# pi5_main, quadruped_sim and system_sim all read them from here.
+#
+# GAIT_STEPS  ticks per cycle; one tick is STEP_TICK_MS = 90 ms on the Picos.
+# SWING_STEPS swing samples per leg. The foot is in the air for SWING_STEPS - 1
+#             ticks (the first and last samples sit on the ground), and the
+#             swing duration sets the knee's peak speed: 5 keeps the 188:1 knee
+#             at ~60% of its free speed, 4 pushes it to ~71%.
+#
+# Whatever is left, GAIT_STEPS - 4 * SWING_STEPS, is four-feet-down time, and
+# phase_offsets() gives ALL of it to the two diagonal crossings (see there).
+# It must be even and at least 2:
+#     26 / 5  ->  3 ticks per crossing, 5.3 cm/s   (default: passes the
+#                                                   friction check straight AND
+#                                                   turning)
+#     24 / 5  ->  2 ticks per crossing, 5.8 cm/s   (passes it straight only;
+#                                                   try once the robot has
+#                                                   walked on the real floor)
+#     20 / 4  ->  2 ticks per crossing, 6.9 cm/s   (swing 0.20, knee ~71%)
+# The friction check assumes 0.5 g of foot grip, and a foot slipping in a turn
+# is a fall, so the default takes the margin. Re-run `quadruped_sim.py
+# --report` and `system_sim.py gait` after a change.
+GAIT_STEPS = 26
+SWING_STEPS = 5
+# Sideways lean at the two side transitions, as a multiple of the midpoint of
+# the two legs' leans (see body_shift_profile). 2.0 keeps the margin at the
+# switch point equal to the full lean's (measured >= +2.3 cm, straight to spin).
+SIDE_LEAN_SCALE = 2.0
 
-    Evenly spaced quarter-cycle, which walks the legs in the stable crawl order
-    FL -> RR -> FR -> RL with a four-feet-down beat between each lift.
+
+def crossing_ticks(num_steps, swing_steps):
+    """Four-feet-down ticks before each diagonal crossing, or None if the layout
+    leaves no room (the original 20-step, 25%-swing gait has none)."""
+    spare = num_steps - 4 * swing_steps
+    if spare >= 2 and spare % 2 == 0:
+        return spare // 2
+    return None
+
+
+def lift_starts(num_steps, swing_steps=SWING_STEPS):
+    """{leg: global tick at which that leg plays its buffer index 0}.
+
+    The crawl order is FL -> RR -> FR -> RL. FL->RR and FR->RL are DIAGONAL
+    pairs: while FL is up the body must sit on RR's side of the FR-RL diagonal,
+    and while RR is up on FL's side of the same line. It can only cross while
+    all four feet are down. RR->FR and RL->FL are not: one point beside the body
+    (to the left, or to the right) is inside both legs' support triangles, so
+    those transitions need no four-feet-down time at all -- the lean can move
+    during the swings. So every spare tick goes to the crossings:
+
+        FL swings, gap, RR swings, FR swings, gap, RL swings.
+
+    Even quarter spacing instead gave each transition one tick, and at the
+    24/5 layout that left a 4-8 cm lean crossing in a single 90 ms tick:
+    about 2 g sideways, where foot friction gives ~0.5 g.
     """
-    return [0, num_steps // 2, (3 * num_steps) // 4, num_steps // 4]
+    gap = crossing_ticks(num_steps, swing_steps)
+    if gap is None:
+        return {LEG_FL: 0, LEG_RR: num_steps // 4, LEG_FR: num_steps // 2,
+                LEG_RL: (3 * num_steps) // 4}
+    s = swing_steps
+    return {LEG_FL: 0, LEG_RR: s + gap, LEG_FR: 2 * s + gap, LEG_RL: 3 * s + 2 * gap}
+
+
+def phase_offsets(num_steps, swing_steps=SWING_STEPS):
+    """Per-leg phase offsets, indexed by leg id: leg L plays its buffer index
+    (t + offsets[L]) % num_steps at global tick t.
+
+    Crawl order FL -> RR -> FR -> RL. With room for it (see crossing_ticks) the
+    spacing is uneven, putting the four-feet-down time where the body lean has
+    to cross a diagonal (see lift_starts). Without room -- the original 20-step
+    gait with a 5-sample swing -- it is even quarter-cycle spacing, exactly as
+    before: [0, N/2, 3N/4, N/4].
+    """
+    starts = lift_starts(num_steps, swing_steps)
+    return [(num_steps - starts[leg]) % num_steps for leg in LEG_ORDER]
 
 
 def airborne_schedule(swing_steps, offsets, num_steps):
@@ -88,8 +157,85 @@ def _circular_smooth(points, width):
     return out
 
 
-def body_shift_profile(swing_steps, offsets, num_steps, magnitude, smooth_width=1):
+def _lean_toward_opposite(leg, magnitude):
+    hx, hy = HIP_POSITIONS[OPPOSITE_LEG[leg]]
+    norm = math.hypot(hx, hy)
+    return (magnitude * hx / norm, magnitude * hy / norm)
+
+
+def body_shift_profile(swing_steps, offsets, num_steps, magnitude,
+                       side_scale=SIDE_LEAN_SCALE):
     """Where the body should sit, per global tick, so it does not tip mid-crawl.
+
+    While a leg is up the body leans toward the diagonally opposite hip (see
+    _step_shift_profile for why). Between lifts the lean moves as a straight
+    line through keyframes, never as a jump:
+
+      * DIAGONAL CROSSING (FL->RR, FR->RL): the lean is held through the
+        landing leg's touchdown sample, then crosses linearly over the
+        four-feet-down ticks phase_offsets() reserved for it, arriving before
+        the next leg's liftoff sample.
+      * SIDE TRANSITION (RR->FR, RL->FL): no four-feet-down time is needed. The
+        lean moves during the landing leg's swing to a point beside the body
+        that is inside both legs' support triangles, is there at the shared
+        touchdown/liftoff tick, and moves on to the next leg's lean during that
+        leg's swing. side_scale sets how far out that point is (see
+        SIDE_LEAN_SCALE).
+
+    Needs a layout with crossing time (crossing_ticks); otherwise -- the
+    original 20-step gait -- this returns the original stepped profile.
+
+    Returns [(sx, sy)] in body-frame cm, one entry per tick. Positive X is right,
+    positive Y is forward. The feet must move by the NEGATIVE of this.
+    """
+    if magnitude <= 0 or not swing_steps:
+        return [(0.0, 0.0)] * num_steps
+    n = num_steps
+    s = max(swing_steps) + 1                 # swing samples, incl. both ground ones
+    if crossing_ticks(n, s) is None:
+        return _step_shift_profile(swing_steps, offsets, n, magnitude)
+
+    starts = {leg: (-offsets[leg]) % n for leg in LEG_ORDER}
+    order = sorted(LEG_ORDER, key=lambda leg: starts[leg])
+    keys = {}                                # unwrapped tick -> (sx, sy)
+    for idx, leg in enumerate(order):
+        nxt = order[(idx + 1) % 4]
+        a = starts[leg]
+        a_next = starts[nxt] if starts[nxt] > a else starts[nxt] + n
+        lean = _lean_toward_opposite(leg, magnitude)
+        lean_next = _lean_toward_opposite(nxt, magnitude)
+        if OPPOSITE_LEG[leg] == nxt:         # diagonal crossing
+            keys[a + s] = lean
+            keys[a_next] = lean_next
+        else:                                 # side transition
+            side = (side_scale * (lean[0] + lean_next[0]) / 2,
+                    side_scale * (lean[1] + lean_next[1]) / 2)
+            keys[a + 1] = lean
+            keys[a + s] = side
+            keys[a_next] = side
+            keys[a_next + s - 1] = lean_next
+
+    folded = {}
+    for t, v in keys.items():
+        folded[t % n] = v
+    ticks = sorted(folded)
+    out = []
+    for t in range(n):
+        before = [k for k in ticks if k <= t]
+        after = [k for k in ticks if k > t]
+        k0 = before[-1] if before else ticks[-1] - n
+        k1 = after[0] if after else ticks[0] + n
+        v0, v1 = folded[k0 % n], folded[k1 % n]
+        f = (t - k0) / (k1 - k0)
+        out.append((v0[0] + (v1[0] - v0[0]) * f, v0[1] + (v1[1] - v0[1]) * f))
+    return out
+
+
+def _step_shift_profile(swing_steps, offsets, num_steps, magnitude, smooth_width=1):
+    """The original stepped profile, used only for the 20-step layout (no
+    four-feet-down time to cross in), so that layout reproduces exactly.
+
+    Where the body should sit, per global tick, so it does not tip mid-crawl.
 
     With the feet directly under the hips, lifting one leg leaves a support
     triangle whose hypotenuse runs corner to corner THROUGH the body centre --

@@ -36,9 +36,9 @@ Team does not offer.
 
 | Tab      | Contents |
 |----------|----------|
-| Drive    | Status pills (including PACK battery volts), banners (including low/critical battery), live MJPEG feed (corner button for full screen with controls), Snapshot and Record buttons that save to Photos, steering, Home x4 / Stand / Go / Stop |
+| Drive    | Status pills (including PACK battery volts), banners (including low/critical battery), live MJPEG feed (corner button for full screen with controls), Snapshot and Record buttons that save to Photos, steering, Home x4 (disabled while the robot is standing or walking) / Stand / Go / Stop |
 | Navigate | Robot GPS, route map (opens on the robot; Fit centers on it; Track follows it and rotates the map to its compass heading; tap to add waypoints), NAV MODE Start / Pause / Stop, route editor |
-| Systems  | Sensor Readout (all of `/api/state`: battery pack volts and per-cell, INA226 Pi 5 V rail current/voltage/power, GPS, subsystems, robot, navigation, legs), obstacle avoidance, subsystem health, motor currents, leg deactivation |
+| Systems  | Sensor Readout (from `/api/state`: battery pack volts and per-cell, INA226 Pi 5 V rail current/voltage/power, GPS, subsystems, robot, navigation, legs), obstacle avoidance, subsystem health, motor currents, leg deactivation. `/api/state` now also carries IMU roll/pitch and, per leg, link age, Pico firmware version, joint angles, tracking error and encoder errors; the app does not show those yet -- the web dashboard's Diagnostics panel does |
 | Settings | Robot address (default `apex.local`), connection details, icon toggle (A.P.E.X. logo or robot render), open web dashboard in your browser |
 
 ## Files

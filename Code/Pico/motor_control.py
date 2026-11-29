@@ -1,53 +1,110 @@
 import time
+import machine
 from machine import Pin, PWM
 
 # --- Configuration ---
+# Default belt/pulley reduction between the gearbox output shaft and the joint
+# (joint pulley teeth / motor pulley teeth). 1 means the joint turns exactly as
+# far as the gearbox shaft. Override per joint with JointController's
+# external_reduction argument if a joint's two pulleys are not the same size --
+# a wrong value here scales every angle on that joint.
 EXTERNAL_GEAR_REDUCTION = 1
 MIN_STALL_POWER = 0.15
+# No drive inside this error (deg); see the deadband note in move_to().
+DEADBAND_DEG = 1.0
+# The output ramps from 0 at DEADBAND_DEG to the full PID value this many
+# degrees further out, instead of jumping straight to ~80%.
+DEADBAND_RAMP_DEG = 0.5
 
 # --- Stall detection ---------------------------------------------------------
 # kp = 0.8 saturates the output for any error above 1.25 deg, so a joint that
 # meets something it cannot move sits at 100% duty with nothing to bring it back
 # down -- no current limit, no thermal cutout. Held, that cooks the motor or the
-# BTS7960. This is the software backstop until the BTS7960 IS current-sense pins
-# are wired (see ENGINEERING_NOTES).
+# BTS7960. This is the software backstop.
 #
-# The discriminator is PROGRESS, not duty: a normal large move also saturates,
-# but it closes its error fast. The gait's worst legitimate case is the Stand/Go
-# ramp, whose steps are small, and a full 90 deg swing at the measured 266 deg/s
-# still completes in ~0.34 s. 1.5 s of full duty with the error refusing to fall
-# by STALL_PROGRESS_DEG is not a move in progress -- it is a jam.
+# The discriminator is whether the SHAFT IS TURNING, measured at the encoder:
+#
+#   * a jammed motor's encoder does not move, by definition;
+#   * a healthy joint that is saturated is moving fast -- even a lagging one
+#     covers far more than STALL_PROGRESS_DEG inside the timeout.
+#
+# The earlier version also accepted "the error fell by 2 deg" as progress and
+# restarted its timer whenever the output left saturation. Both are wrong while
+# WALKING: the gait target sweeps back and forth, so it moves TOWARD a stuck
+# joint twice per cycle. Each pass made the error fall (read as progress) and
+# cross zero (read as un-saturated), restarting a 1.5 s timer every ~0.4 s. A
+# joint jammed mid-stride therefore never latched at all -- simulated: no STALL
+# in 4 s of walking on a locked knee. Encoder movement is the only progress
+# signal now, and time is ACCUMULATED: it counts up while the output is
+# saturated with the shaft still, and counts back down at an EIGHTH of that
+# rate while it is not. An equal-rate count-down never caught a jam that
+# leaves the motor saturated less than half the stride, and a knee jammed
+# near its stance angle can be saturated for as little as ~12-36% of each
+# stride while walking. At an eighth, anything saturated more than ~11% of
+# the time eventually trips (system_sim.py stall). A healthy joint still never
+# accumulates: whenever it is saturated it also moves STALL_PROGRESS_DEG,
+# which clears the clock (no false trip in 30 s of simulated straight walking,
+# arcing and spinning). BENCH CHECK: hold a knee during a walk on the stand --
+# STALL then ABORTED. If it ever trips during normal walking instead, go back
+# to a quarter (dt >> 2 in _update_stall).
 STALL_TIMEOUT_S = 1.5
-STALL_PROGRESS_DEG = 2.0
+# Encoder travel that counts as "the shaft is turning". 5 deg rather than 2 so
+# that belt stretch and gearbox backlash -- which let the motor wind a couple of
+# degrees each way against a jammed joint -- are not mistaken for motion.
+STALL_PROGRESS_DEG = 5.0
+# Largest single step added to the stall clock, so one long gap between calls
+# (drive cut, a slow pass) cannot count as a long stall.
+_STALL_MAX_DT_US = 20000
 
 # Quadrature transition table: index = (prev_state << 2) | new_state
-# where state = (A << 1) | B. Valid single-step transitions only;
-# invalid/skipped transitions (missed edges) map to 0 (ignored) rather
-# than corrupting the count.
-_QUAD_TABLE = {
-    0b0001: 1, 0b0111: 1, 0b1110: 1, 0b1000: 1,
-    0b0010: -1, 0b1011: -1, 0b1101: -1, 0b0100: -1,
-}
+# where state = (A << 1) | B.
+#   +1 / -1  valid single-step transition
+#    0       no change (both channels read the same as last time)
+#    2       INVALID: both channels changed at once, which means an edge was
+#            missed. Not counted as motion, but counted in enc_errors so drift
+#            is visible instead of silent.
+# A tuple, not a dict: the handler below runs as a HARD interrupt, where a
+# tuple index is allocation-free and faster than dict.get().
+_QUAD_INVALID = 2
+_QUAD_TABLE = (
+     0,  1, -1,  2,
+    -1,  0,  2,  1,
+     1,  2,  0, -1,
+     2, -1,  1,  0,
+)
 
 class JointController:
-    def __init__(self, rpwm_pin, lpwm_pin, en_pin, enc_a_pin, enc_b_pin, gear_ratio, ppr, reverse, initial_angle):
+    def __init__(self, rpwm_pin, lpwm_pin, en_pin, enc_a_pin, enc_b_pin, gear_ratio, ppr, reverse, initial_angle,
+                 external_reduction=None):
         """
-        gear_ratio: 99.5 (from specs)
+        gear_ratio: gearbox ratio of this joint's motor -- 99.5 for the 60 RPM
+            5203 (roll, pitch), 188.6 for the 30 RPM 5203 (knee)
         ppr: 28 (from specs, full quadrature decoded)
+        external_reduction: joint pulley teeth / motor pulley teeth for this
+            joint. None uses EXTERNAL_GEAR_REDUCTION.
         """
         # --- Hardware Setup ---
-        self.en = Pin(en_pin, Pin.OUT)
+        # Drive the PWM pins to 0 BEFORE enabling the bridge, so the enable
+        # edge can never coincide with a stale duty left by a previous run.
+        self.en = Pin(en_pin, Pin.OUT, value=0)
         self.reverse = reverse
 
         self.forward_pwm = PWM(Pin(rpwm_pin))
         self.backward_pwm = PWM(Pin(lpwm_pin))
-        self.forward_pwm.freq(1000)   # Dropped to 1000Hz for optocoupler stability
-        self.backward_pwm.freq(1000)  # Dropped to 1000Hz for optocoupler stability
-        
+        # 1 kHz. (The IBT-2 module has no optocouplers -- its inputs go through
+        # a 74HC244 buffer -- so this is a choice, not a limit. If it is ever
+        # raised, re-check driver heating and the current-sense filtering.)
+        self.forward_pwm.freq(1000)
+        self.backward_pwm.freq(1000)
+        self.forward_pwm.duty_u16(0)
+        self.backward_pwm.duty_u16(0)
+
         self.en.value(1) # Turn on the H-Bridge
-        
+
         # --- Dynamic Math using your Specs ---
-        ticks_per_joint_rev = ppr * gear_ratio * EXTERNAL_GEAR_REDUCTION
+        if external_reduction is None:
+            external_reduction = EXTERNAL_GEAR_REDUCTION
+        ticks_per_joint_rev = ppr * gear_ratio * external_reduction
         self.ticks_per_degree = ticks_per_joint_rev / 360.0
 
         # --- Encoder Setup (full quadrature: both edges, both channels) ---
@@ -59,8 +116,35 @@ class JointController:
         raw_initial_steps = int(initial_angle * self.ticks_per_degree)
         self._steps = -raw_initial_steps if self.reverse else raw_initial_steps
         
-        self.enc_a.irq(trigger=Pin.IRQ_RISING | Pin.IRQ_FALLING, handler=self._encoder_isr)
-        self.enc_b.irq(trigger=Pin.IRQ_RISING | Pin.IRQ_FALLING, handler=self._encoder_isr)
+        # Count of invalid (double-step) transitions seen by the ISR. Each one
+        # is at least one lost count, so this is the drift indicator: it should
+        # stay at 0. pico_main reports the total to the Pi.
+        self.enc_errors = 0
+
+        # HARD interrupts. A soft (scheduled) handler waits behind whatever the
+        # main loop is doing, including a multi-millisecond garbage collection.
+        # At full speed one motor makes an edge every ~0.36 ms, so several
+        # arrive during one GC pause, collapse into a single late call, and the
+        # table rightly rejects the resulting multi-step jump -- counts are
+        # lost and the joint angle drifts with nothing to correct it. A hard
+        # handler runs immediately, even mid-GC, on the condition that it never
+        # allocates: everything _encoder_isr touches is a pre-existing small
+        # int, tuple or attribute.
+        #
+        # The bound method is created ONCE here. Writing self._encoder_isr
+        # inline would build a new bound-method object at each use.
+        self._isr_ref = self._encoder_isr
+        self.hard_irq = True
+        try:
+            self.enc_a.irq(trigger=Pin.IRQ_RISING | Pin.IRQ_FALLING, handler=self._isr_ref, hard=True)
+            self.enc_b.irq(trigger=Pin.IRQ_RISING | Pin.IRQ_FALLING, handler=self._isr_ref, hard=True)
+        except TypeError:
+            # Firmware build without hard pin IRQs: fall back to the old
+            # behaviour rather than refusing to boot. enc_errors will then
+            # climb under load, which is the signal to update MicroPython.
+            self.hard_irq = False
+            self.enc_a.irq(trigger=Pin.IRQ_RISING | Pin.IRQ_FALLING, handler=self._isr_ref)
+            self.enc_b.irq(trigger=Pin.IRQ_RISING | Pin.IRQ_FALLING, handler=self._isr_ref)
 
         # --- PID Tuning for goBILDA ---
         self.kp = 0.8
@@ -83,16 +167,16 @@ class JointController:
         self.last_time = time.ticks_us()
 
         # Stall latch. Set by move_to() when the output has been saturated for
-        # STALL_TIMEOUT_S without the error falling; pico_main polls it and
+        # STALL_TIMEOUT_S with the shaft not turning; pico_main polls it and
         # raises the existing ABORTED/recovery path. Cleared only by
         # clear_stall() or zero_at(), so it cannot silently un-latch.
         self.stalled = False
-        self._stall_since = None
-        self._stall_ref = 0.0
+        # Microseconds of "saturated with the shaft still" accumulated so far.
+        self._stall_us = 0
+        self._stall_last = time.ticks_us()
+        # Encoder count at the last point the shaft was seen to have moved.
         self._stall_steps = self._steps
         # Encoder movement that counts as "the shaft is turning", in ticks.
-        # A jammed motor's encoder does not move; anything that does is making
-        # progress even if it cannot keep up with the target.
         self._stall_move_ticks = max(1, int(STALL_PROGRESS_DEG * self.ticks_per_degree))
 
     def reset_pid(self):
@@ -109,54 +193,75 @@ class JointController:
 
     def clear_stall(self):
         self.stalled = False
-        self._stall_since = None
-        self._stall_ref = 0.0
+        self._stall_us = 0
+        self._stall_last = time.ticks_us()
         self._stall_steps = self._steps
 
     def _update_stall(self, now, error, saturated):
-        """Latch self.stalled when the output has been pinned with no progress.
+        """Latch self.stalled when the output has been pinned with the shaft still.
 
-        Progress resets the window, so a long legitimate move never trips it --
-        only an error that refuses to fall while the motor is at full duty.
+        See the STALL_* notes at the top of the file. In short:
 
-        Progress is TWO signals, either of which clears the window:
+          * encoder moved STALL_PROGRESS_DEG since the last reference -> the
+            shaft is turning, clear the clock and take a new reference;
+          * otherwise, saturated  -> the clock counts up;
+          * otherwise             -> the clock counts down at an eighth of
+                                     the rate (not below zero).
 
-          * the error fell by STALL_PROGRESS_DEG -- the joint is closing on its
-            target;
-          * the encoder moved by the same amount -- the shaft is turning, even
-            if the target is running away from it faster than the joint can go.
-
-        The encoder term is what makes a false latch structurally impossible
-        rather than merely unlikely. Without it, a joint that tracks a fast
-        swing with a persistent 1-9 deg lag is saturated the whole time and its
-        error never falls 2 deg below the ratchet floor, so the timer would run
-        out mid-stride and abort a perfectly healthy leg into a three-legged
-        recovery -- itself a fall risk. A jammed motor has a stationary encoder
-        by definition, so requiring both costs nothing on a real jam.
+        A jam trips after STALL_TIMEOUT_S of net saturated time. A healthy joint
+        cannot: whenever it is saturated it is also moving, which clears the
+        clock long before the timeout.
         """
-        if not saturated or abs(error) < 1.0:
-            self._stall_since = None
-            return
+        dt = time.ticks_diff(now, self._stall_last)
+        self._stall_last = now
+        if dt < 0:
+            dt = 0
+        elif dt > _STALL_MAX_DT_US:
+            dt = _STALL_MAX_DT_US
+
         steps = self._steps
-        if self._stall_since is None:
-            self._stall_since = now
-            self._stall_ref = abs(error)
+        if abs(steps - self._stall_steps) >= self._stall_move_ticks:
             self._stall_steps = steps
-        elif (abs(error) <= self._stall_ref - STALL_PROGRESS_DEG
-                or abs(steps - self._stall_steps) >= self._stall_move_ticks):
-            self._stall_since = now              # still moving -- keep going
-            self._stall_ref = abs(error)
-            self._stall_steps = steps
-        elif time.ticks_diff(now, self._stall_since) / 1000000.0 >= STALL_TIMEOUT_S:
-            self.stalled = True
+            self._stall_us = 0
+            return
+
+        if saturated and abs(error) >= 1.0:
+            self._stall_us += dt
+            if self._stall_us >= STALL_TIMEOUT_S * 1000000:
+                self.stalled = True
+        elif self._stall_us > 0:
+            self._stall_us -= dt >> 3      # an eighth of the fill rate
+            if self._stall_us < 0:
+                self._stall_us = 0
 
     def _encoder_isr(self, pin):
         # Full quadrature decode: sample both channels, look up direction
         # from the state transition table for 4x resolution.
+        # HARD IRQ CONTEXT: no allocation allowed in here. No floats, no
+        # strings, no prints, no new objects.
         new_state = (self.enc_a.value() << 1) | self.enc_b.value()
-        index = (self._last_state << 2) | new_state
-        self._steps += _QUAD_TABLE.get(index, 0)
+        delta = _QUAD_TABLE[(self._last_state << 2) | new_state]
+        if delta == _QUAD_INVALID:
+            self.enc_errors += 1
+        else:
+            self._steps += delta
         self._last_state = new_state
+
+    def all_off(self, coast=False):
+        """Zero both PWMs. For the firmware's exit path (an unhandled
+        exception, Ctrl-C), where nothing will be running the PID any more.
+
+        EN is left HIGH by default: with both inputs low the BTS7960 turns on
+        both low-side switches, which shorts the motor and brakes it, so a
+        loaded leg sags slowly instead of dropping. coast=True also pulls EN
+        low, which makes both half-bridges high-impedance (free-wheeling).
+        """
+        try:
+            self.forward_pwm.duty_u16(0)
+            self.backward_pwm.duty_u16(0)
+        finally:
+            if coast:
+                self.en.value(0)
 
     def zero_at(self, angle_deg):
         """Redefines the leg's CURRENT physical position as angle_deg, without
@@ -166,7 +271,13 @@ class JointController:
         move_to() doesn't see a stale integral/derivative from before the jump.
         """
         raw_steps = int(angle_deg * self.ticks_per_degree)
-        self._steps = -raw_steps if self.reverse else raw_steps
+        new_steps = -raw_steps if self.reverse else raw_steps
+        # The encoder ISR does a read-modify-write on _steps. Mask interrupts
+        # for the one assignment so an edge cannot land between the ISR's read
+        # and its write and resurrect the old count.
+        irq_state = machine.disable_irq()
+        self._steps = new_steps
+        machine.enable_irq(irq_state)
         self.integral = 0
         self.prev_error = None
         self.clear_stall()
@@ -236,14 +347,29 @@ class JointController:
         # 3. Calculate Output (-1.0 to 1.0)
         output = (self.kp * error) + (self.ki * self.integral) + (self.kd * derivative)
         
-        # 4. Deadband & Stiction Handling
-        if abs(error) < 1.0: 
-            output = 0 
-            self.integral = 0 
-        elif abs(output) < MIN_STALL_POWER:
-            # Fall back to the error's sign when the PID terms cancel exactly.
-            direction = output if output != 0 else error
-            output = MIN_STALL_POWER if direction > 0 else -MIN_STALL_POWER
+        # 4. Deadband, stiction floor, and a ramp out of the deadband.
+        #
+        # kp alone is 0.8 at the 1 deg deadband edge, so the output used to jump
+        # from 0 to 80% the instant the error crossed it. Under a steady load (a
+        # standing knee) that is a limit cycle: the joint sags to the edge, gets
+        # an 80% kick, lands back inside the deadband, drive cuts, it sags again
+        # -- simulated at ~36 on/off cycles a second on every loaded knee
+        # (system_sim.py hold). The output now ramps from 0 at the edge to the
+        # full value DEADBAND_RAMP_DEG further out, so it settles at a steady
+        # duty that holds the load (~1.1 deg of sag standing, simulated).
+        # Walking tracking is unchanged (rms within 0.1 deg) and time at full
+        # duty falls from 11% to 9% (measured on the 24-step gait).
+        if abs(error) < DEADBAND_DEG:
+            output = 0
+            self.integral = 0
+        else:
+            if abs(output) < MIN_STALL_POWER:
+                # Fall back to the error's sign when the PID terms cancel exactly.
+                direction = output if output != 0 else error
+                output = MIN_STALL_POWER if direction > 0 else -MIN_STALL_POWER
+            ramp = (abs(error) - DEADBAND_DEG) / DEADBAND_RAMP_DEG
+            if ramp < 1.0:
+                output *= ramp
 
         # 5. Clamp power output
         pwr = max(-1.0, min(1.0, output))

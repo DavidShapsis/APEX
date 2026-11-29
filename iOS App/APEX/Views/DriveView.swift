@@ -221,7 +221,8 @@ struct StartupCard: View {
                         Text((s.isHomed(leg) ? "✓ " : "") + "Home " + Leg.names[leg])
                     }
                     .apexButton(s.isHomed(leg) ? .on : .normal)
-                    .disabled(!live)
+                    // The controller refuses Home while the robot is up.
+                    .disabled(!live || s.isStanding || s.isWalking)
                 }
             }
             HStack(spacing: 8) {

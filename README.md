@@ -28,7 +28,7 @@ APEX is designed to walk across varied outdoor terrain using real-time inverse k
 - **Mission Control Dashboard** — web UI for homing, standing, walking, steering and navigation; works with no internet
 - **Fault-Tolerant Sensors** — every sensor runs on its own thread, so a dead one degrades safely instead of freezing the robot
 - **ROS 2 Integration** — dashboard and controller talk over ROS 2 topics
-- **Per-Motor Current Sensing** — every motor driver's current is read and shown live on the dashboard; a mid-swing spike is treated as an early foot touchdown and triggers recovery
+- **Per-Motor Current Sensing** — every motor driver's current is read and shown live on the dashboard; a mid-swing spike can be treated as an early foot touchdown and trigger recovery (off until its thresholds are calibrated on the bench)
 
 For how all of this works, see **[TECHNICAL.md](TECHNICAL.md)**.
 
@@ -81,7 +81,7 @@ cd Code/Pi5
 python3 single_leg_test.py
 ```
  
-Then open `http://<pi-ip>:5000` in a browser for the control panel and live camera feed.
+Then open `http://<pi-ip>:5000` in a browser for the control panel and live camera feed. Nothing moves until you place the leg in the home pose by hand (roll 90°, pitch 0°, knee 180°) and press **HOME**, then **START**, which ramps it into the gait. **RELAX** cuts motor drive without losing the home position.
  
 ### Running full production
  
@@ -91,19 +91,20 @@ source /opt/ros/<distro>/setup.bash      # e.g. humble, jazzy, lyrical
 python3 pi5_main.py
 ```
 
-On the robot this runs inside a ROS 2 Docker container (privileged, host networking) with a Python venv for the pip packages. Stop it with Ctrl+C or `pkill -f pi5_main`; either way it shuts down cleanly and leaves "stopped" on the OLED.
+On the robot this runs inside a ROS 2 Docker container (privileged, host networking) with a Python venv for the pip packages. Stop it with Ctrl+C or `pkill -f pi5_main`; either way it shuts down cleanly: a walking robot is settled to the stand pose and held there, and the OLED shows "stopped". If the process dies without cleaning up (`kill -9`, a crash, a pulled cable), each Pico notices the missing heartbeat within 1 s and stops walking.
  
 ### Pico Firmware
  
-Flash each Pico with MicroPython, then copy the contents of `Code/Pico/` to the Pico filesystem. The main loop starts automatically on boot. **The legs do not move on their own** -- each Pico just holds its power-on position under light PID until it's homed. From the web dashboard: home each leg individually, then **Stand**, then **Go**. A **Stop** control cuts motor power without losing homing.
+Flash each Pico with MicroPython, then copy the contents of `Code/Pico/` to the Pico filesystem. The main loop starts automatically on boot. **The legs do not move on their own** -- each Pico just holds its power-on position under light PID until it's homed. From the web dashboard: home each leg individually, then **Stand**, then **Go**. A **Stop** control cuts motor power without losing homing. Home is only accepted while the robot is stopped, and a Pico refuses all motion until it has been homed since it last powered up.
  
 ### ⚠ Before powering the motors
  
-- **Re-flash all four Picos.** Seven firmware fixes live on the Pico side; a Pi running current code against old firmware still cannot stand, and still will not walk. See the banner in `ENGINEERING_NOTES.md`.
+- **Re-flash all four Picos and update the Pi in the same session.** The Pi sends a heartbeat the firmware now requires, Stand ramps from the position each Pico reports, and the Pico refuses motion until homed, so old firmware with new Pi code (or the reverse) will not work. See the banners in `ENGINEERING_NOTES.md`.
+- **`ENABLE_WATCHDOG = True` in `pico_main.py`** resets a board about 2 s after you stop the script in Thonny. Set it to `False` for bench sessions in the REPL, and back to `True` before the robot carries its weight.
 - **Copy every file in `Code/Pico/`** to each board, including `mcp3208.py`, `current_sense.py` and `contact_detect.py`.
-- **Calibrate `TOUCHDOWN_AMPS` in `pico_main.py`.** The touchdown abort ships with uncalibrated 3.0 A placeholders. See `ENGINEERING_NOTES.md` → *Ground contact — current sensing replaced the FSR*.
+- **The touchdown abort ships disabled** (`TOUCHDOWN_AMPS` all `None` in `pico_main.py`); uncalibrated placeholders tripped on the first swing. To turn it on, log each joint's current on the stand with the foot swinging in the air and then pressed down, and set each threshold between the two. Do this after flashing the current-channel fix. See `ENGINEERING_NOTES.md` → *Ground contact — current sensing replaced the FSR*.
 - **Set `LEG_ID`** on each board — all four currently ship as `0`.
-- **Check the IMU roll/pitch signs on a stand.** Levelling assumes right-side-down is positive roll and nose-up is positive pitch. If either axis is bolted in backwards the correction is positive feedback and will drive the robot over. Steps are in `ENGINEERING_NOTES.md` → *Before you walk it*.
+- **Check the IMU roll/pitch signs on a stand.** Levelling assumes right-side-down is positive roll and nose-up is positive pitch. If either axis is bolted in backwards the correction is positive feedback and will drive the robot over. The dashboard's **Diagnostics** panel shows the live readings; steps are in `ENGINEERING_NOTES.md` → *Before you walk it*.
  
 ---
  
@@ -122,17 +123,18 @@ More details, and a guide to installing it on your own phone, are coming soon.
 | IK / FK engine | Complete |
 | Gait generation | Complete |
 | Pico PID motor control | Complete |
-| Pi-Pico serial protocol | Complete — frames stage on the Pico, re-sends rate-limited to 10 Hz |
+| Pi-Pico serial protocol | Complete — frames stage on the Pico, re-sends rate-limited to 10 Hz, heartbeat with a 1 s timeout on each Pico |
 | IMU stabilization | Complete — **verify the roll/pitch signs on a stand first** |
 | GPS navigation | Complete |
 | Camera streaming | Complete |
 | Recovery path | Complete |
 | Homing / Stand / Go / Stop dashboard workflow | Complete |
 | ML obstacle avoidance | Built, needs hardware tuning |
-| Motor stall protection (software) | Complete — error *and* encoder must both stall; needs a bench check |
+| Motor stall protection (software) | Complete — trips when full duty accumulates with the encoder not turning, including while walking; needs a bench check |
 | Per-motor current sensing (BTS7960 `IS`, MCP3208) | Built, not yet run on hardware |
-| Foot-contact abort (current-based, replaces FSR) | Built — thresholds need bench calibration |
+| Foot-contact abort (current-based, replaces FSR) | Built, shipped disabled — thresholds need bench calibration |
 | Motor Currents dashboard panel | Complete |
+| Diagnostics dashboard panel (IMU roll/pitch, Pico link and firmware version, joint angles and tracking error) | Complete — web dashboard only so far |
 | Mechanical build | In progress |
 | Custom PCB | In progress |
 | CAD files | In progress |
@@ -171,7 +173,7 @@ The Fusion 360 files (`.f3z`, `.f3d`) are stored with [Git LFS](https://git-lfs.
 
   ```bash
   git lfs install
-  git clone https://github.com/shaps987/APEX.git
+  git clone https://github.com/DavidShapsis/APEX.git
   ```
 
   If you already cloned without LFS, run `git lfs pull` inside the repo.

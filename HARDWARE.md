@@ -124,8 +124,24 @@ frozen status frame is never mistaken for a live one.
 
 ## Leg boards: Pico pins and current sensing
 
-Every leg board is identical: one Pico, three BTS7960 drivers (roll, pitch, knee)
-and one MCP3208 ADC. Pins from `Code/Pico/pico_main.py`:
+### Motors per leg
+
+| Joint | goBILDA part | Gearbox | Free speed (12 V) | Stall torque |
+| --- | --- | --- | --- | --- |
+| Roll | 5203-2402-0100 | 99.5:1 | 60 RPM | 133.2 kg.cm |
+| Pitch | 5203-2402-0100 | 99.5:1 | 60 RPM | 133.2 kg.cm |
+| Knee | 5203-2402-0188 | 188:1 | 30 RPM | 250 kg.cm |
+
+All three use the same motor (9.2 A stall, 0.25 A no-load at 12 V), so the
+drivers, fuses and current sensing are identical on every joint. The knee's
+gearbox ratio is `KNEE_GEAR_RATIO = 188.6` in `Code/Pico/pico_main.py`
+(5281.1 encoder pulses per output revolution / 28). The slower knee sets the
+gait tick: `STEP_TICK_MS = 90` on the Pico and `STEP_TICK_S = 0.090` on the Pi
+must match.
+
+Every leg is identical: one Pico, three BTS7960 drivers (roll, pitch, knee)
+and one MCP3208 ADC, and each of the two PCBs carries two legs' worth. Pins
+from `Code/Pico/pico_main.py`:
 
 | Pico GPIO | Signal |
 |---|---|
@@ -147,19 +163,27 @@ GP16 used to be the FSR foot sensor; the FSR is gone.
 
 | Channel | Signal |
 |---|---|
-| CH0 / CH1 | roll driver `R_IS` / `L_IS` |
+| CH0 / CH1 | knee driver `R_IS` / `L_IS` |
 | CH2 / CH3 | pitch driver `R_IS` / `L_IS` |
-| CH4 / CH5 | knee driver `R_IS` / `L_IS` |
+| CH4 / CH5 | roll driver `R_IS` / `L_IS` |
 | CH6 | pack voltage divider on one ADC per board, tied to GND on the other (see below) |
 | CH7 | not connected |
 
-The joint-to-pair mapping and the R/L order within each pair are
-**unconfirmed**. Command one joint to move and see which reading moves (enable
-`CURRENT_LOG` or open the dashboard's Motor Currents panel), then fix `channels=`
-in `pico_main.py` if needed.
+This is the mapping in the PCB V1 netlist (the same for both Picos on a board;
+the even channel of each pair is the `R_IS` on the same connector as `RPWM`),
+and `channels=` in `pico_main.py` matches it. Earlier firmware had roll and knee
+swapped. It is still worth one bench check, because the harness could differ
+from the schematic: command one joint to move and confirm it is that joint's
+reading that moves (enable `CURRENT_LOG` or open the dashboard's Motor Currents
+panel).
 
 Power the MCP3208 (VDD and VREF) from **3.3 V**. The code assumes VREF = 3.3 V,
 and a 5 V supply would also drive GP16 at 5 V, which the Pico can't take.
+
+**PCB V1 assembly: do not populate R65** (0 Ω). On each board the shared 3.3 V
+net (both MCP3208s, the level shifters) is fed from one Pico's 3V3 output
+(J44 pin 5). R65 would also join the other Pico's 3V3 output (J46 pin 5) to it,
+putting the two Picos' regulators in parallel.
 
 ### Each `IS` line (24 total, 6 per leg)
 
@@ -176,8 +200,9 @@ keeps every case, including the BTS7960's 7 mA fault current, inside the ADC's
 range (full numbers in `ENGINEERING_NOTES.md` → *Ground contact — current
 sensing replaced the FSR*). Keep it at or below ~700 Ω.
 
-Optional: a 1 µF capacitor from each MCP3208 input to GND smooths the 1 kHz PWM
-ripple (undecided; see `ENGINEERING_NOTES.md`).
+A 1 µF capacitor from each MCP3208 input to GND smooths the 1 kHz PWM ripple.
+PCB V1 has them fitted on every `IS` input (twelve per board), plus one on the
+pack-voltage input.
 
 ### Verify before connecting the ADC
 

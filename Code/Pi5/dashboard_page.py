@@ -352,6 +352,7 @@ _PAGE = """
         .cur-table th { color: var(--apex-muted); font-weight: 600; letter-spacing: .06em; }
         .cur-table th:first-child, .cur-table td:first-child { text-align: left; }
         .cur-table .na { color: var(--apex-muted); }
+        .cur-table .bad { color: #ff3b30; }
 
         .transport-row { display: flex; gap: .5rem; margin-top: .6rem; }
         .transport-row .apex-btn { flex: 1 1 0; min-width: 0; padding: .7rem .3rem; }
@@ -451,6 +452,50 @@ _PAGE = """
             });
             document.getElementById('curChip').innerText = reporting + '/4 LEGS';
         }
+        // Diagnostics. s.imu: {valid, roll, pitch} in deg. s.legs_diag: per leg
+        // {age_ms, fw, pose[3], track_err[3], enc_errors}, null where not
+        // reported. s.pico_fw_expected: the version pi5_main expects.
+        function renderDiag(s) {
+            const imu = s.imu;
+            if (imu) {
+                const ok = imu.valid === 1 && imu.roll !== null && imu.pitch !== null;
+                [['imuRoll', imu.roll], ['imuPitch', imu.pitch]].forEach(([id, v]) => {
+                    const cell = document.getElementById(id);
+                    cell.innerText = ok ? (v > 0 ? '+' : '') + v.toFixed(1) + '°' : '--';
+                    cell.classList.toggle('na', !ok);
+                });
+            }
+            const legs = s.legs_diag;
+            if (!legs || legs.length < 4) return;
+            const has = v => v !== null && v !== undefined;
+            const triple = a => a.map(v => v.toFixed(1)).join('/');
+            let linked = 0, fwBad = 0;
+            LEG_NAMES.forEach((name, i) => {
+                const d = legs[i] || {};
+                const cell = k => document.getElementById('dg_' + name + '_' + k);
+                const live = has(d.age_ms) && d.age_ms <= 1000;
+                if (live) linked++;
+                cell('link').innerText = !has(d.age_ms) ? 'never'
+                    : (d.age_ms < 10000 ? d.age_ms + 'ms' : Math.round(d.age_ms / 1000) + 's');
+                cell('link').classList.toggle('bad', !live);
+                // A leg that talks but reports no version runs firmware older
+                // than the version report itself.
+                const fwOk = has(d.fw) && d.fw === s.pico_fw_expected;
+                if (live && !fwOk) fwBad++;
+                cell('fw').innerText = has(d.fw) ? String(d.fw) : (live ? 'old' : '--');
+                cell('fw').classList.toggle('bad', live && !fwOk);
+                cell('enc').innerText = has(d.enc_errors) ? String(d.enc_errors) : '--';
+                cell('enc').classList.toggle('bad', has(d.enc_errors) && d.enc_errors > 0);
+                cell('ang').innerText = d.pose ? triple(d.pose) : '--';
+                cell('ang').classList.toggle('na', !d.pose);
+                cell('err').innerText = d.track_err ? triple(d.track_err) : '--';
+                cell('err').classList.toggle('na', !d.track_err);
+                cell('err').classList.toggle('bad', !!d.track_err &&
+                                             d.track_err.some(v => Math.abs(v) > 10));
+            });
+            document.getElementById('diagChip').innerText =
+                linked + '/4 LINKED' + (fwBad ? ' · FW MISMATCH' : '');
+        }
         // g: {fix, sats, lat, lon, heading}; lat/lon null without a fix,
         // heading null without a compass. Heading is true north, filtered.
         const COMPASS_PTS = ['N', 'NE', 'E', 'SE', 'S', 'SW', 'W', 'NW'];
@@ -509,6 +554,10 @@ _PAGE = """
                     const btn = document.getElementById('home_' + name);
                     btn.classList.toggle('on', s.homed[i] === 1);
                     btn.innerText = (s.homed[i] === 1 ? '✓ ' : '') + 'Home ' + name;
+                    // Homing says "this leg is at the home pose now", which is
+                    // false while the robot is up. The controller refuses it
+                    // then too; this just stops the button inviting it.
+                    btn.disabled = (s.standing === 1 || s.walking === 1);
 
                     const deactBtn = document.getElementById('deact_' + name);
                     const isOff = s.deactivated[i] === 1;
@@ -522,6 +571,7 @@ _PAGE = """
                 document.getElementById('pillStand').classList.toggle('live', s.standing === 1);
                 document.getElementById('pillWalk').classList.toggle('live', s.walking === 1);
                 renderCurrents(s.currents);
+                renderDiag(s);
                 renderGps(s.gps);
                 renderPower(s.power);
                 renderPack(s.pack_volts);
@@ -866,6 +916,47 @@ _PAGE = """
                 <button id="deact_FR" class="apex-btn" onclick="toggleLeg(1, false)">Deactivate FR</button>
                 <button id="deact_RR" class="apex-btn" onclick="toggleLeg(2, false)">Deactivate RR</button>
                 <button id="deact_RL" class="apex-btn" onclick="toggleLeg(3, false)">Deactivate RL</button>
+            </div>
+        </div>
+
+        <div class="apex-card">
+            <div class="nav-sec" id="sec_diag">
+                <button class="nav-sec-head" onclick="toggleSection('sec_diag')">
+                    <span class="nav-sec-chevron">&#9654;</span>
+                    <span class="nav-sec-title">Diagnostics</span>
+                    <span class="nav-sec-chip" id="diagChip">0/4 LINKED</span>
+                </button>
+                <div class="nav-sec-body">
+                    <div class="info" id="i_diag"><b>IMU</b>: live roll and pitch. The
+                        levelling expects <b>roll +</b> with the right side down and
+                        <b>pitch +</b> with the nose up; check both on the stand before
+                        walking. <b>link</b>: time since that leg's Pico last sent anything
+                        (red over 1 s). <b>fw</b>: its firmware version, red if it is not
+                        the version this controller expects, <b>old</b> if it is too old to
+                        say -- a board missed in a reflash. <b>enc</b>: encoder decode
+                        errors, should stay 0. <b>angles</b>: measured roll/pitch/knee.
+                        <b>error</b>: target minus measured, red over 10&deg;.</div>
+                    <button class="info-btn" onclick="toggleInfo('i_diag')"
+                            style="align-self:flex-start;margin-bottom:.5rem;">i</button>
+                    <table class="cur-table">
+                        <tr><th>IMU</th><th>roll</th><th>pitch</th></tr>
+                        <tr><td>deg</td><td id="imuRoll" class="na">--</td><td id="imuPitch" class="na">--</td></tr>
+                    </table>
+                    <table class="cur-table">
+                        <tr><th>Leg</th><th>link</th><th>fw</th><th>enc</th></tr>
+                        <tr><td>FL</td><td id="dg_FL_link">--</td><td id="dg_FL_fw">--</td><td id="dg_FL_enc">--</td></tr>
+                        <tr><td>FR</td><td id="dg_FR_link">--</td><td id="dg_FR_fw">--</td><td id="dg_FR_enc">--</td></tr>
+                        <tr><td>RR</td><td id="dg_RR_link">--</td><td id="dg_RR_fw">--</td><td id="dg_RR_enc">--</td></tr>
+                        <tr><td>RL</td><td id="dg_RL_link">--</td><td id="dg_RL_fw">--</td><td id="dg_RL_enc">--</td></tr>
+                    </table>
+                    <table class="cur-table">
+                        <tr><th>Leg</th><th>angles r/p/k</th><th>error r/p/k</th></tr>
+                        <tr><td>FL</td><td id="dg_FL_ang">--</td><td id="dg_FL_err">--</td></tr>
+                        <tr><td>FR</td><td id="dg_FR_ang">--</td><td id="dg_FR_err">--</td></tr>
+                        <tr><td>RR</td><td id="dg_RR_ang">--</td><td id="dg_RR_err">--</td></tr>
+                        <tr><td>RL</td><td id="dg_RL_ang">--</td><td id="dg_RL_err">--</td></tr>
+                    </table>
+                </div>
             </div>
         </div>
 
