@@ -43,3 +43,10 @@ luma.oled>=3.12          # pulls in luma.core + pillow
 # and vision_test/obstacle_avoidance_test.ipynb (which also needs Jupyter).
 # Uncomment on a dev machine.
 # matplotlib>=3.6
+
+# --- ToF terrain check (optional) ---------------------------------------
+# Arducam ToF camera (B0410) for tof_terrain.py. Install with Arducam's
+# Install_dependencies.sh (github.com/ArduCAM/Arducam_tof_camera): it adds the
+# Pi 5 dtoverlay, the apt SDK and this package. Arducam pins numpy<2.0 for it.
+# Without it, tof_terrain still runs its --selftest and --coverage.
+# ArducamDepthCamera

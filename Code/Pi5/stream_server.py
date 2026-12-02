@@ -45,6 +45,7 @@ class RobodogStreamer(Node):
         self.dir_pub = self.create_publisher(Int32, '/apex/navigation/cmd_dir', 10)
         self.nav_mode_pub = self.create_publisher(Bool, '/apex/navigation/nav_mode', 10)
         self.avoid_pub = self.create_publisher(Bool, '/apex/vision/cmd_avoid', 10)
+        self.terrain_pub = self.create_publisher(Bool, '/apex/terrain/cmd_enable', 10)
         self.home_leg_pub = self.create_publisher(Int32, '/apex/homing/cmd_home_leg', 10)
         self.stand_pub = self.create_publisher(Bool, '/apex/homing/cmd_stand', 10)
         self.go_pub = self.create_publisher(Bool, '/apex/homing/cmd_go', 10)
@@ -79,6 +80,7 @@ class RobodogStreamer(Node):
         self.current_direction = 0
         self.nav_mode = False  # Track state of autonomous navigation
         self.avoid_mode = False  # Track state of vision obstacle avoidance
+        self.terrain_mode = False  # Track state of the ToF terrain check
 
         # The route lives on the controller (Navigator). This is the browser's
         # working copy: what the operator has typed but not necessarily sent.
@@ -106,6 +108,8 @@ class RobodogStreamer(Node):
             'wp_dist_m': None, 'hdop': None, 'vision_ms': None,
             'cpu_temp_c': None, 'throttle_flags': None, 'events': [],
             'manual_hold': 0, 'reidentifying': 0, 'client_age_s': None,
+            'terrain_available': 0, 'terrain_enabled': 0, 'terrain_state': 0,
+            'terrain_stride': 100, 'terrain_side': 0, 'terrain_legs': [0, 0, 0, 0],
         }
 
         self.app.add_url_rule('/video_feed', 'video_feed', self.video_feed)
@@ -113,6 +117,7 @@ class RobodogStreamer(Node):
         self.app.add_url_rule('/set_direction', 'set_direction', self.set_direction, methods=['POST'])
         self.app.add_url_rule('/toggle_nav', 'toggle_nav', self.toggle_nav, methods=['POST'])
         self.app.add_url_rule('/toggle_avoid', 'toggle_avoid', self.toggle_avoid, methods=['POST'])
+        self.app.add_url_rule('/toggle_terrain', 'toggle_terrain', self.toggle_terrain, methods=['POST'])
         self.app.add_url_rule('/home_leg', 'home_leg', self.home_leg, methods=['POST'])
         self.app.add_url_rule('/stand', 'stand', self.stand, methods=['POST'])
         self.app.add_url_rule('/go', 'go', self.go, methods=['POST'])
@@ -243,6 +248,15 @@ class RobodogStreamer(Node):
                 status['manual_hold'] = hold
                 status['reidentifying'] = reid
                 status['client_age_s'] = age_ds / 10.0 if age_ds >= 0 else None
+            if len(data) >= 195:
+                # See terrain_block in pi5_main.
+                status['terrain_available'] = data[186]
+                status['terrain_enabled'] = data[187]
+                status['terrain_state'] = data[188]
+                status['terrain_stride'] = data[189]
+                status['terrain_side'] = data[190]
+                status['terrain_legs'] = list(data[191:195])
+                self.terrain_mode = bool(data[187])
             self.homing_status = status
 
     def index(self):
@@ -302,6 +316,18 @@ class RobodogStreamer(Node):
         msg.data = self.avoid_mode
         self.avoid_pub.publish(msg)
         return jsonify({"ok": True, "avoid_mode": self.avoid_mode})
+
+    def toggle_terrain(self):
+        """Toggles the ToF terrain check (foothold checking). Like avoidance it
+        only ever slows the robot, in manual and NAV mode alike."""
+        if not self.homing_status.get('terrain_available'):
+            return jsonify({"ok": False, "terrain_mode": False,
+                            "error": "ToF camera not running on the Pi."}), 409
+        self.terrain_mode = not self.terrain_mode
+        msg = Bool()
+        msg.data = self.terrain_mode
+        self.terrain_pub.publish(msg)
+        return jsonify({"ok": True, "terrain_mode": self.terrain_mode})
 
     def home_leg(self):
         try:
@@ -409,6 +435,11 @@ class RobodogStreamer(Node):
     HEALTH_NAMES = ('imu', 'gps', 'compass', 'power', 'camera', 'audio')
     JOINT_NAMES = ('roll', 'pitch', 'knee')
     AVOID_STATE_NAMES = ('off', 'clear', 'avoiding', 'clearing', 'blocked', 'escape')
+    # Must match TerrainState.CODES / SIDE_CODES and Foothold.CODES in tof_terrain.py.
+    TERRAIN_STATE_NAMES = ('off', 'clear', 'caution', 'slowed', 'blocked')
+    TERRAIN_SIDE_NAMES = (None, 'left', 'right', 'both')
+    FOOTHOLD_NAMES = ('safe', 'unknown', 'rough', 'slope', 'edge', 'step_up',
+                      'swing_blocked', 'drop', 'occluded')
     COMPASS_POINTS = ('N', 'NE', 'E', 'SE', 'S', 'SW', 'W', 'NW')
 
     def api_state(self):
@@ -491,6 +522,11 @@ class RobodogStreamer(Node):
 
         wp_total, wp_index = s.get('wp_total', 0), s.get('wp_index', 0)
         code = s.get('avoid_state', 0)
+        t_code = s.get('terrain_state', 0)
+        t_side = s.get('terrain_side', 0)
+
+        def _name(names, i):
+            return names[i] if 0 <= i < len(names) else 'unknown'
         doc = {
             'meta': {
                 'schema': 1,
@@ -541,6 +577,18 @@ class RobodogStreamer(Node):
                 'steer_deg': s.get('avoid_steer', 0),
                 'stride_pct': s.get('avoid_stride', 100),
                 'inference_ms': s.get('vision_ms'),   # null = no fresh depth frame
+            },
+            'terrain': {
+                'available': s.get('terrain_available') == 1,
+                'enabled': s.get('terrain_enabled') == 1,
+                'state': _name(self.TERRAIN_STATE_NAMES, t_code),
+                'state_code': t_code,
+                'stride_pct': s.get('terrain_stride', 100),
+                'blocked_side': (self.TERRAIN_SIDE_NAMES[t_side]
+                                 if 0 <= t_side < len(self.TERRAIN_SIDE_NAMES) else None),
+                # Foothold at the full stride, per leg (FL, FR, RR, RL).
+                'footholds': {LEG_NAMES[i]: _name(self.FOOTHOLD_NAMES, c)
+                              for i, c in enumerate(s.get('terrain_legs') or [0] * 4)},
             },
             'pi': dict({'cpu_temp_c': s.get('cpu_temp_c'),
                         'throttle_flags': s.get('throttle_flags')},

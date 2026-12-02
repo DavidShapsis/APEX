@@ -7,6 +7,7 @@ struct SystemsView: View {
             SensorsCard()
             DiagnosticsCard()
             AvoidanceCard()
+            TerrainCard()
             HealthCard()
             CurrentsCard()
             DebugCard()
@@ -311,6 +312,55 @@ struct AvoidanceCard: View {
                     }
                 } else {
                     Text("Off. Steering is unmodified.")
+                        .foregroundStyle(Color.apexMuted)
+                }
+            }
+            .font(.system(size: 13, design: .monospaced))
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(10)
+            .background(Color.apexWell, in: RoundedRectangle(cornerRadius: 8))
+            .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Color(white: 0.13), lineWidth: 1))
+        }
+    }
+}
+
+@MainActor
+struct TerrainCard: View {
+    @Environment(RobotStore.self) private var store
+
+    var body: some View {
+        let s = store.status
+        ApexCard("Terrain Check (ToF)", info: """
+            Depth camera on the nose maps the ground ahead. Before each step it checks where every \
+            foot will land (holes, drops, steps, edges, rubble) and shortens the stride so the feet \
+            land short of a hazard. Nothing safe means it marches in place. Only ever slows the \
+            robot. Each new walk starts a fresh map, at half stride until the ground under the \
+            front feet has been seen.
+            """, chip: s.terrainIsAvailable ? (s.terrainIsOn ? TerrainStateInfo.from(s.terrainState).label : "OFF") : "NO CAMERA",
+            chipLive: s.terrainIsOn) {
+            Button {
+                store.toggleTerrain()
+            } label: {
+                Text(!s.terrainIsAvailable ? "Terrain: no camera" : (s.terrainIsOn ? "Terrain: on" : "Terrain: off"))
+            }
+            .apexButton(s.terrainIsOn ? .on : .off, tall: true)
+            .disabled(!store.isConnected || !s.terrainIsAvailable)
+
+            Group {
+                if !s.terrainIsAvailable {
+                    Text("ToF camera not running. Check its ribbon and 5 V lead, then run python3 tof_terrain.py --live on the Pi.")
+                        .foregroundStyle(Color.apexMuted)
+                } else if s.terrainIsOn {
+                    let st = TerrainStateInfo.from(s.terrainState)
+                    VStack(alignment: .leading, spacing: 4) {
+                        (Text(st.label).bold().foregroundStyle(st.color)
+                            + Text("  \(st.detail)").foregroundStyle(Color.apexText))
+                        Text("stride \(s.terrainStride)%  ·  \(s.terrainFootholdText)")
+                            .foregroundStyle(Color(red: 111 / 255, green: 111 / 255, blue: 121 / 255))
+                    }
+                } else {
+                    Text("Off. Stride is unmodified.")
                         .foregroundStyle(Color.apexMuted)
                 }
             }

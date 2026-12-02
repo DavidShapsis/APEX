@@ -250,7 +250,7 @@ _PAGE = """
         }
 
         /* ---- avoidance readout -------------------------------------------------- */
-        #avoidState {
+        #avoidState, #terrainState {
             font-family: ui-monospace, Consolas, monospace; font-size: .82rem;
             color: var(--apex-muted); background: #0c0c0f; border: 1px solid #222228;
             border-radius: 8px; padding: .6rem .7rem; margin: .8rem 0 0; min-height: 2.6rem;
@@ -441,6 +441,21 @@ _PAGE = """
             4: ['BLOCKED',  '#ff3b30', 'no gap -- marching in place'],
             5: ['ESCAPE',   '#ff3b30', 'arcing to find a way out']
         };
+        function toggleTerrain() {
+            fetch('/toggle_terrain', {"method": 'POST'})
+            .then(r => r.json())
+            .then(d => { if (!d.ok && d.error) alert(d.error); });
+        }
+        // Must match TerrainState.CODES and Foothold.CODES in tof_terrain.py.
+        const TERRAIN_STATES = {
+            0: ['OFF',     '#ff3b30', 'no depth frames -- walking unchecked'],
+            1: ['CLEAR',   '#4ade80', 'every touchdown checked safe'],
+            2: ['CAUTION', '#f0a020', 'ground under the front feet not mapped yet -- half stride'],
+            3: ['SLOWED',  '#f0a020', 'hazard ahead, stride shortened to land short of it'],
+            4: ['BLOCKED', '#ff3b30', 'no safe stride -- marching in place']
+        };
+        const FOOTHOLDS = ['safe', 'unknown', 'rough', 'slope', 'edge', 'step up',
+                           'swing blocked', 'drop', 'hole'];
         const LEG_NAMES = ['FL', 'FR', 'RR', 'RL'];
         const JOINT_NAMES = ['roll', 'pitch', 'knee'];
         // c: 24 mA values, [leg][joint][R, L]; -1 means no data for that joint.
@@ -727,6 +742,33 @@ _PAGE = """
                           s.avoid_steer + '° · stride ' + s.avoid_stride + '%</span>'
                         : 'off — steering is unmodified';
                 }
+
+                const terrBtn = document.getElementById('terrainBtn');
+                const terrChip = document.getElementById('terrainChip');
+                terrBtn.disabled = s.terrain_available !== 1;
+                if (s.terrain_available !== 1) {
+                    terrBtn.classList.remove('on');
+                    terrBtn.classList.add('off');
+                    terrBtn.innerText = 'TERRAIN: NO CAMERA';
+                    terrChip.innerText = 'N/A';
+                    document.getElementById('terrainState').innerHTML =
+                        'ToF camera not running. Check its ribbon and 5 V lead, then run ' +
+                        '<code>python3 tof_terrain.py --live</code> on the Pi.';
+                } else {
+                    const on = s.terrain_enabled === 1;
+                    terrBtn.classList.toggle('on', on);
+                    terrBtn.classList.toggle('off', !on);
+                    terrBtn.innerText = on ? 'TERRAIN: ON' : 'TERRAIN: OFF';
+                    const st = TERRAIN_STATES[s.terrain_state] || TERRAIN_STATES[0];
+                    terrChip.innerText = on ? st[0] : 'OFF';
+                    const feet = (s.terrain_legs || []).map(
+                        (c, i) => LEG_NAMES[i] + ' ' + (FOOTHOLDS[c] || '?')).join(' · ');
+                    document.getElementById('terrainState').innerHTML = on
+                        ? '<span style="color:' + st[1] + '"><b>' + st[0] + '</b></span> — ' + st[2] +
+                          '<br><span style="color:#6f6f79">stride ' + s.terrain_stride + '% · ' +
+                          feet + '</span>'
+                        : 'off — stride is unmodified';
+                }
             }).catch(() => { statusDown = true; });
         }
         // ---- GPS route editor ---------------------------------------
@@ -976,6 +1018,26 @@ _PAGE = """
                             style="align-self:flex-start;margin-bottom:.5rem;">i</button>
                     <button id="avoidBtn" class="apex-btn wide off" onclick="toggleAvoid()" disabled>AVOIDANCE: OFF</button>
                     <p id="avoidState">&mdash;</p>
+                </div>
+            </div>
+
+            <div class="nav-sec" id="sec_terrain">
+                <button class="nav-sec-head" onclick="toggleSection('sec_terrain')">
+                    <span class="nav-sec-chevron">&#9654;</span>
+                    <span class="nav-sec-title">Terrain Check (ToF)</span>
+                    <span class="nav-sec-chip" id="terrainChip">OFF</span>
+                </button>
+                <div class="nav-sec-body">
+                    <div class="info" id="i_terrain">Depth camera on the nose maps the ground
+                        ahead. Before each step it checks where every foot will land (holes,
+                        drops, steps, edges, rubble) and shortens the stride so the feet land
+                        short of a hazard; nothing safe &rarr; marches in place. Only ever slows
+                        the robot. Each new walk starts a fresh map, at half stride until the
+                        ground under the front feet has been seen.</div>
+                    <button class="info-btn" onclick="toggleInfo('i_terrain')"
+                            style="align-self:flex-start;margin-bottom:.5rem;">i</button>
+                    <button id="terrainBtn" class="apex-btn wide off" onclick="toggleTerrain()" disabled>TERRAIN: OFF</button>
+                    <p id="terrainState">&mdash;</p>
                 </div>
             </div>
         </div>

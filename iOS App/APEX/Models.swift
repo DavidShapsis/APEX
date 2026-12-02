@@ -60,6 +60,13 @@ struct ApexStatus: Decodable, Equatable {
     var gps = GPSInfo()
     /// Battery pack volts (averaged VBAT readings). nil = no fresh reading.
     var packVolts: Double? = nil
+    // ToF terrain check (tof_terrain.py). Codes: TerrainStateInfo / Foothold below.
+    var terrainAvailable: Int = 0
+    var terrainEnabled: Int = 0
+    var terrainState: Int = 0
+    var terrainStride: Int = 100
+    var terrainSide: Int = 0
+    var terrainLegs: [Int] = [0, 0, 0, 0]
 
     init() {}
 
@@ -75,6 +82,12 @@ struct ApexStatus: Decodable, Equatable {
         case wpTotal = "wp_total"
         case navMode = "nav_mode"
         case navPaused = "nav_paused"
+        case terrainAvailable = "terrain_available"
+        case terrainEnabled = "terrain_enabled"
+        case terrainState = "terrain_state"
+        case terrainStride = "terrain_stride"
+        case terrainSide = "terrain_side"
+        case terrainLegs = "terrain_legs"
     }
 
     init(from decoder: Decoder) throws {
@@ -97,11 +110,18 @@ struct ApexStatus: Decodable, Equatable {
         currents = try c.decodeIfPresent([Int].self, forKey: .currents) ?? d.currents
         gps = try c.decodeIfPresent(GPSInfo.self, forKey: .gps) ?? d.gps
         packVolts = try c.decodeIfPresent(Double.self, forKey: .packVolts)
+        terrainAvailable = try c.decodeIfPresent(Int.self, forKey: .terrainAvailable) ?? d.terrainAvailable
+        terrainEnabled = try c.decodeIfPresent(Int.self, forKey: .terrainEnabled) ?? d.terrainEnabled
+        terrainState = try c.decodeIfPresent(Int.self, forKey: .terrainState) ?? d.terrainState
+        terrainStride = try c.decodeIfPresent(Int.self, forKey: .terrainStride) ?? d.terrainStride
+        terrainSide = try c.decodeIfPresent(Int.self, forKey: .terrainSide) ?? d.terrainSide
+        terrainLegs = try c.decodeIfPresent([Int].self, forKey: .terrainLegs) ?? d.terrainLegs
 
         // Pad short arrays so index lookups in the UI never trap.
         while homed.count < 4 { homed.append(0) }
         while deactivated.count < 4 { deactivated.append(0) }
         while currents.count < 24 { currents.append(-1) }
+        while terrainLegs.count < 4 { terrainLegs.append(0) }
     }
 
     // MARK: Derived state (same rules as dashboard_page.py refreshStatus)
@@ -121,6 +141,13 @@ struct ApexStatus: Decodable, Equatable {
     var hasRoute: Bool { wpTotal > 0 }
     var avoidIsAvailable: Bool { avoidAvailable == 1 }
     var avoidIsOn: Bool { avoidEnabled == 1 }
+    var terrainIsAvailable: Bool { terrainAvailable == 1 }
+    var terrainIsOn: Bool { terrainEnabled == 1 }
+
+    /// "FL safe · FR drop · ..." for the terrain readout.
+    var terrainFootholdText: String {
+        (0..<4).map { "\(Leg.names[$0]) \(Foothold.name(terrainLegs[$0]))" }.joined(separator: " · ")
+    }
 
     func isHomed(_ leg: Int) -> Bool { homed.indices.contains(leg) && homed[leg] == 1 }
     func isDeactivated(_ leg: Int) -> Bool { deactivated.indices.contains(leg) && deactivated[leg] == 1 }
@@ -189,6 +216,30 @@ struct AvoidStateInfo {
         default: return .init(label: "OFF", color: .apexMuted, detail: "Not running")
         }
     }
+}
+
+/// Must match TerrainState.CODES in tof_terrain.py.
+struct TerrainStateInfo {
+    let label: String
+    let color: Color
+    let detail: String
+
+    static func from(_ code: Int) -> TerrainStateInfo {
+        switch code {
+        case 1: return .init(label: "CLEAR", color: .apexGreen, detail: "Every touchdown checked safe")
+        case 2: return .init(label: "CAUTION", color: .apexAmber, detail: "Ground under the front feet not mapped yet, half stride")
+        case 3: return .init(label: "SLOWED", color: .apexAmber, detail: "Hazard ahead, stride shortened to land short of it")
+        case 4: return .init(label: "BLOCKED", color: .apexBad, detail: "No safe stride, marching in place")
+        default: return .init(label: "OFF", color: .apexBad, detail: "No depth frames, walking unchecked")
+        }
+    }
+}
+
+/// Must match Foothold.CODES in tof_terrain.py.
+enum Foothold {
+    static let names = ["safe", "unknown", "rough", "slope", "edge", "step up",
+                        "swing blocked", "drop", "hole"]
+    static func name(_ code: Int) -> String { names.indices.contains(code) ? names[code] : "?" }
 }
 
 /// One row of the route editor. Text, not numbers, while the operator types.

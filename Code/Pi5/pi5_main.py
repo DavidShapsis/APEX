@@ -73,6 +73,15 @@ except Exception as _vision_err:
     ObstacleAvoider, AvoidState = None, None
     print(f"[VISION] obstacle avoidance unavailable: {_vision_err}")
 
+# ToF terrain check: same rule. tof_terrain itself only needs numpy; the
+# Arducam SDK is imported inside it and a missing one shows up at bring-up.
+try:
+    from tof_terrain import (TerrainGuard, TerrainState, ToFCamera, Foothold,
+                             TerrainLog)
+except Exception as _tof_err:
+    TerrainGuard = TerrainState = ToFCamera = Foothold = TerrainLog = None
+    print(f"[TOF] terrain check unavailable: {_tof_err}")
+
 class RobotMode:
     """What the operator asked for. Only nav_mode_callback writes this."""
     MANUAL = 0
@@ -322,6 +331,7 @@ class PiQuadrupedController(Node):
         self.dir_sub = self.create_subscription(Int32, '/apex/navigation/cmd_dir', self.direction_callback, 10)
         self.nav_mode_sub = self.create_subscription(Bool, '/apex/navigation/nav_mode', self.nav_mode_callback, 10)
         self.avoid_sub = self.create_subscription(Bool, '/apex/vision/cmd_avoid', self.avoid_callback, 10)
+        self.terrain_sub = self.create_subscription(Bool, '/apex/terrain/cmd_enable', self.terrain_callback, 10)
         # Route editing from the dashboard. Flat [lat0, lon0, lat1, lon1, ...];
         # an empty array is a valid message meaning "no route", which parks the
         # robot at the next AUTONOMOUS pass rather than leaving a stale one.
@@ -499,6 +509,17 @@ class PiQuadrupedController(Node):
         self.avoid_state_code = 0    # AvoidState.CODES value, for the dashboard
         self.avoid_steer = 0.0
         self.avoid_stride_scale = 1.0
+
+        # --- ToF terrain check (tof_terrain.py) ---
+        # Same pattern as avoidance: its own fields, toggled from the
+        # dashboard, only ever SLOWS the robot. OFF at boot unless
+        # APEX_TERRAIN=1 in .env, so plain walking tests are unaffected.
+        self.terrain = None          # set by main() once the ToF camera is up
+        self.terrain_enabled = os.environ.get('APEX_TERRAIN', '0') == '1'
+        self.terrain_state_code = 0  # TerrainState.CODES value
+        self.terrain_stride_scale = 1.0
+        self.terrain_side_code = 0   # TerrainState.SIDE_CODES value
+        self.terrain_leg_codes = [0, 0, 0, 0]   # Foothold.CODES, LEG_ORDER
 
         # --- Background Serial Worker Thread Management ---
         self.serial_lock = threading.Lock()
@@ -858,18 +879,26 @@ class PiQuadrupedController(Node):
         is 0 anyway), and ESCAPE wants a real spin, not one throttled to a
         third by its low stride_scale.
         """
-        d = max(-90.0, min(90.0, float(direction)))
-        spin_frac = min(1.0, abs(d) / YAW_FULL_SPIN_DEG)
-        fwd_stride = 10.0 * stride_scale * (1.0 - spin_frac)
-        # Negate: +d (turn right / clockwise) is a negative (clockwise) yaw in
-        # the math frame body_twist_xy_path uses.
-        yaw_deg = -MAX_YAW_PER_CYCLE * spin_frac * math.copysign(1.0, d)
+        fwd_stride, yaw_deg = self.command_motion(direction, stride_scale)
         # Lean harder into the support tripod as the turn tightens.
         turn_frac = abs(yaw_deg) / MAX_YAW_PER_CYCLE
         body_shift_cm = (BODY_SHIFT_CM
                          + (TURN_BODY_SHIFT_CM - BODY_SHIFT_CM) * turn_frac)
         return self.build_gait(fwd_stride, yaw_deg, roll_tilt=roll_tilt,
                                pitch_tilt=pitch_tilt, body_shift_cm=body_shift_cm)
+
+    @staticmethod
+    def command_motion(direction, stride_scale):
+        """(forward stride cm, yaw deg per cycle) for a turn command -- the
+        mapping gait_for_command builds from. Split out so the ToF terrain
+        odometry integrates exactly what the legs were sent."""
+        d = max(-90.0, min(90.0, float(direction)))
+        spin_frac = min(1.0, abs(d) / YAW_FULL_SPIN_DEG)
+        fwd_stride = 10.0 * stride_scale * (1.0 - spin_frac)
+        # Negate: +d (turn right / clockwise) is a negative (clockwise) yaw in
+        # the math frame body_twist_xy_path uses.
+        yaw_deg = -MAX_YAW_PER_CYCLE * spin_frac * math.copysign(1.0, d)
+        return fwd_stride, yaw_deg
 
     def engage_walking(self):
         """Ramps from the stand pose into the gait's first frame; the serial
@@ -1173,6 +1202,17 @@ class PiQuadrupedController(Node):
         age = -1 if seen is None else min(int((time.monotonic() - seen) * 10), 2 ** 31 - 1)
         return [hold, reid, age]
 
+    def terrain_block(self):
+        """[available, enabled, state code, stride %, blocked side code,
+        foothold code x4 in LEG_ORDER] for the status message. Codes are
+        TerrainState.CODES / SIDE_CODES and Foothold.CODES in tof_terrain."""
+        with self.serial_lock:
+            return ([int(self.terrain is not None), int(self.terrain_enabled),
+                     int(self.terrain_state_code),
+                     int(round(self.terrain_stride_scale * 100)),
+                     int(self.terrain_side_code)]
+                    + [int(c) for c in self.terrain_leg_codes])
+
     def record_event_line(self, s, line):
         """Adds a STALL / CONTACT / ABORTED line to the dashboard's event log.
         Does not consume the line; the normal handlers still see it. ABORTED
@@ -1270,7 +1310,8 @@ class PiQuadrupedController(Node):
          IMU / firmware / per-leg link, pose and tracking (see diagnostics_block),
          waypoint distance dm, HDOP*100, vision ms, CPU temp*10, throttle flags
          (see extra_readout), event log (see events_block),
-         manual hold, re-identifying, client age (see control_block)].
+         manual hold, re-identifying, client age (see control_block),
+         ToF terrain check (see terrain_block)].
 
         Fields are only ever APPENDED, never inserted: stream_server reads each
         block by fixed index behind a length check, so an older dashboard against
@@ -1311,7 +1352,8 @@ class PiQuadrupedController(Node):
                     + self.diagnostics_block()
                     + [int(v) for v in self.extra_readout]
                     + self.events_block()
-                    + self.control_block())
+                    + self.control_block()
+                    + self.terrain_block())
         self.homing_status_pub.publish(msg)
 
     def swing_steps(self, height_z):
@@ -1458,6 +1500,14 @@ class PiQuadrupedController(Node):
             self.avoid_enabled = bool(msg.data)
         self.get_logger().info(
             f"Obstacle avoidance {'ENABLED' if msg.data else 'DISABLED'}")
+
+    def terrain_callback(self, msg):
+        """Dashboard toggle for the ToF terrain check. Flag only, like
+        avoid_callback: the control loop applies it."""
+        with self.serial_lock:
+            self.terrain_enabled = bool(msg.data)
+        self.get_logger().info(
+            f"Terrain check {'ENABLED' if msg.data else 'DISABLED'}")
 
     def waypoints_callback(self, msg):
         """Replace the GPS route from the dashboard.
@@ -1918,6 +1968,27 @@ def main():
     else:
         disp.line("Avoidance      no lib")
 
+    # ToF terrain check. Its own CSI camera and its own worker thread (project,
+    # map and foothold checks, a few ms per frame); the control loop only reads
+    # the latest result. A missing SDK or unplugged camera boots without it.
+    terrain = None
+    if TerrainGuard is not None:
+        disp.step("ToF")
+        try:
+            terrain = TerrainGuard(ToFCamera())
+            terrain.start()
+            disp.ok("ToF")
+        except Exception as e:
+            print(f"[TOF] failed to start the terrain check: {e}")
+            disp.fail("ToF")
+            terrain = None
+    else:
+        disp.line("ToF            no lib")
+    # Set APEX_TERRAIN_LOG_DIR to get one CSV per walk (for the experiment);
+    # APEX_TERRAIN_LABEL tags the file name, e.g. the test condition.
+    terrain_log_dir = os.environ.get('APEX_TERRAIN_LOG_DIR', '')
+    terrain_label = os.environ.get('APEX_TERRAIN_LABEL', '')
+
     def camera_loop():
         nonlocal cam
         if cam is None:
@@ -1994,6 +2065,7 @@ def main():
 
     controller = PiQuadrupedController()
     controller.avoider = avoider
+    controller.terrain = terrain
     controller.nav_engine = nav_engine
     controller.subsystem_health = dict(health)
 
@@ -2038,6 +2110,11 @@ def main():
     # Edge-detects the avoidance toggle so a detour in progress is cleared once,
     # on the transition, rather than every pass.
     avoid_was_enabled = False
+    # Same for the terrain check, plus the walk edge that starts a fresh map
+    # (and a fresh CSV) for every walk.
+    terrain_was_enabled = False
+    terrain_was_walking = False
+    terrain_log = None
     last_oled_refresh = 0.0
     # Wall time of the last gait frame handed to the worker -- see
     # MIN_GAIT_RESEND_S. 0.0 lets the first update go out immediately.
@@ -2117,6 +2194,7 @@ def main():
                     snap_last_roll = controller.last_sent_roll
                     snap_last_stride = controller.last_sent_stride_scale
                     snap_avoid_enabled = controller.avoid_enabled
+                    snap_terrain_enabled = controller.terrain_enabled
                     snap_manual_hold = controller.manual_hold
                 
                 # imu_snapshot() is None when the last poll failed (imu.update()
@@ -2269,6 +2347,84 @@ def main():
                             controller.avoid_steer = 0.0
                             controller.avoid_stride_scale = 1.0
                 avoid_was_enabled = snap_avoid_enabled
+
+                # --- TOF TERRAIN CHECK -------------------------------------------
+                # Odometry and attitude are fed every pass, enabled or not, so
+                # the map is already right the moment it is switched on. The
+                # motion is what the legs were LAST SENT (0 when not walking):
+                # the map is only as good as that dead reckoning.
+                if terrain is not None:
+                    walking_now = controller.walking_enabled
+                    if walking_now and not terrain_was_walking:
+                        # New walk: forget the last one (the robot may have
+                        # been carried between trials) and start a new CSV.
+                        terrain.reset()
+                        if terrain_log_dir and terrain_log is None:
+                            try:
+                                terrain_log = TerrainLog(terrain_log_dir, label=terrain_label)
+                                print(f"[TOF] logging to {terrain_log.path}")
+                            except Exception as e:
+                                print(f"[TOF] cannot open the terrain log: {e}")
+                    elif terrain_log is not None and not walking_now:
+                        terrain_log.close()
+                        terrain_log = None
+                    terrain_was_walking = walking_now
+                    if walking_now:
+                        fwd_cm, yaw_cycle = controller.command_motion(snap_last_dir, snap_last_stride)
+                    else:
+                        fwd_cm, yaw_cycle = 0.0, 0.0
+                    terrain.set_motion(fwd_cm, yaw_cycle)
+                    terrain.set_attitude(roll_tilt, pitch_tilt)
+
+                    # Planned every pass, enabled or not ("shadow mode"): a
+                    # blind run still logs what the check would have done,
+                    # which is the comparison the experiment needs. It is
+                    # only ACTED on when enabled. The yaw is the one about to
+                    # be sent, so the worker checks the turn as well.
+                    tdec = terrain.plan(
+                        yaw_deg=controller.command_motion(chosen_direction, 1.0)[1])
+                    if snap_terrain_enabled:
+                        # min(), never assignment -- see the avoidance note.
+                        stride_scale = min(stride_scale, tdec.stride_scale)
+                        if tdec.state == TerrainState.BLOCKED and not tdec.turn_ok:
+                            # BLOCKED and even turning in place would put a
+                            # foot somewhere unsafe: march in place straight.
+                            # Never on turn_ok alone: outside BLOCKED a turn
+                            # request is not cancelled (plan() only ever
+                            # clears turn_ok when BLOCKED anyway).
+                            chosen_direction = 0
+                        with controller.serial_lock:
+                            controller.terrain_state_code = TerrainState.CODES.get(tdec.state, 0)
+                            controller.terrain_stride_scale = tdec.stride_scale
+                            controller.terrain_side_code = TerrainState.SIDE_CODES.get(tdec.blocked_side, 0)
+                            controller.terrain_leg_codes = [
+                                Foothold.CODES.get(tdec.legs[l].status, 0) if l in tdec.legs else 0
+                                for l in LEG_ORDER]
+                        if tdec.overriding:
+                            _log_every("terrain", f"[TOF] {tdec.state}: {tdec.reason} "
+                                                  f"-> stride x{tdec.stride_scale:.2f}")
+                        elif tdec.state == TerrainState.OFF and controller.walking_enabled:
+                            # Fails open, like avoidance: a dead ToF must not
+                            # stop the robot -- but say loudly that it is blind.
+                            _log_every("terrain_off", "[TOF] Terrain check is ON but has no "
+                                                      "depth frames -- walking unchecked")
+                    elif terrain_was_enabled:
+                        with controller.serial_lock:
+                            controller.terrain_state_code = 0
+                            controller.terrain_stride_scale = 1.0
+                            controller.terrain_side_code = 0
+                            controller.terrain_leg_codes = [0, 0, 0, 0]
+                    terrain_was_enabled = snap_terrain_enabled
+                    if terrain_log is not None:
+                        pose = terrain.odometry.pose()
+                        terrain_log.write(tdec, {
+                            'x_cm': round(pose.x, 1), 'y_cm': round(pose.y, 1),
+                            'yaw_deg': round(math.degrees(pose.yaw), 1),
+                            'ground_z_cm': round(terrain.ground_z, 1),
+                            'roll_deg': round(roll_tilt, 2),
+                            'pitch_deg': round(pitch_tilt, 2),
+                            'sent_stride': snap_last_stride},
+                            applied=snap_terrain_enabled)
 
                 # Manual hold-in-place: march in place, exactly as avoidance's
                 # BLOCKED state does (direction 0, stride 0). Applied last so
@@ -2500,6 +2656,10 @@ def main():
         pi_health.stop()
         if avoider is not None:
             avoider.stop()
+        if terrain is not None:
+            terrain.stop()
+        if terrain_log is not None:
+            terrain_log.close()
         if cam is not None:
             cam.release()
         controller.destroy_node()
