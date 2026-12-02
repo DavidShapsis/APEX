@@ -438,6 +438,75 @@ class TestCalibration(unittest.TestCase):
             T.fit_mount(empty, T.CameraIntrinsics.from_fov())
 
 
+class TestPi5MainContract(unittest.TestCase):
+    """pi5_main's terrain block lives in main(), which needs ROS and no test
+    runs. This repeats its calls with the SAME names and keywords (see the
+    TOF TERRAIN blocks in pi5_main.py), so renaming anything it uses breaks
+    here instead of on the robot. Keep it in step with pi5_main."""
+
+    def test_calls_pi5_main_makes(self):
+        import csv
+        import shutil
+        import tempfile
+        import time
+        # The import line in pi5_main, name for name.
+        from tof_terrain import (TerrainGuard, TerrainState, ToFCamera, Foothold,  # noqa: F401
+                                 TerrainLog)
+        from inverse_kinematics.ik_and_gait import LEG_ORDER
+
+        camera = T.SyntheticToFCamera(T.HeightField(), lambda: T.BodyPose())
+        terrain = TerrainGuard(camera)               # main(): TerrainGuard(ToFCamera())
+        terrain.start()
+        # Cleanups run last-in first-out: the worker stops, then the log is
+        # closed, then its folder removed -- even if a call below fails
+        # (Windows will not delete an open file).
+        log_dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, log_dir, ignore_errors=True)
+        self.addCleanup(terrain.stop)
+
+        deadline = time.monotonic() + 20.0
+        while terrain.stats()["frames"] == 0 and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertGreater(terrain.stats()["frames"], 0, "worker processed no frames")
+
+        # Walk edge: reset() and a new log.
+        terrain.reset()
+        terrain_log = TerrainLog(log_dir, label="blind")
+        self.addCleanup(terrain_log.close)
+        self.assertTrue(terrain_log.path)
+        # Every pass.
+        terrain.set_motion(10.0, 0.0)
+        terrain.set_attitude(0.5, -0.5)
+        for enabled in (False, True):                # shadow pass, then applied
+            tdec = terrain.plan(yaw_deg=-10.0)
+            stride_scale = min(1.0, tdec.stride_scale)
+            self.assertLessEqual(stride_scale, 1.0)
+            self.assertIsInstance(tdec.state == TerrainState.BLOCKED and not tdec.turn_ok, bool)
+            self.assertIn(tdec.state, TerrainState.CODES)
+            TerrainState.SIDE_CODES.get(tdec.blocked_side, 0)
+            leg_codes = [Foothold.CODES.get(tdec.legs[l].status, 0) if l in tdec.legs else 0
+                         for l in LEG_ORDER]
+            self.assertEqual(len(leg_codes), 4)
+            self.assertIsInstance(tdec.overriding, bool)
+            self.assertTrue(f"{tdec.state}: {tdec.reason} -> stride x{tdec.stride_scale:.2f}")
+            pose = terrain.odometry.pose()
+            terrain_log.write(tdec, {
+                'x_cm': round(pose.x, 1), 'y_cm': round(pose.y, 1),
+                'yaw_deg': round(math.degrees(pose.yaw), 1),
+                'ground_z_cm': round(terrain.ground_z, 1),
+                'roll_deg': 0.5, 'pitch_deg': -0.5,
+                'sent_stride': 1.0},
+                applied=enabled)
+        terrain_log.close()
+        with open(terrain_log.path, newline="") as f:
+            rows = list(csv.DictReader(f))
+        self.assertEqual([r["applied"] for r in rows], ["0", "1"])
+        self.assertIn("ground_z_cm", rows[0])
+
+        terrain.stop()                               # shutdown path
+        self.assertIsNone(terrain._thread)
+
+
 class TestClosedLoop(unittest.TestCase):
     """The robot walking at terrain, with the real crawl timing."""
 
