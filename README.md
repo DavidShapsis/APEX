@@ -116,6 +116,12 @@ More details, and a guide to installing it on your own phone, are coming soon.
 
 ---
 
+## Windows App
+
+The [`Windows App/`](Windows%20App/) folder holds **APEX Mission Control** for Windows, a desktop version of the iOS app. It talks to the same Flask server, shows whether the laptop is on the `APEXWifi` network, and finds the robot automatically. Double-click `build_exe.bat` to build `dist\APEXMissionControl.exe`; see the [Windows App README](Windows%20App/README.md) for details.
+
+---
+
 ## Project Status
  
 | Component | Status |
@@ -134,7 +140,7 @@ More details, and a guide to installing it on your own phone, are coming soon.
 | Per-motor current sensing (BTS7960 `IS`, MCP3208) | Built, not yet run on hardware |
 | Foot-contact abort (current-based, replaces FSR) | Built, shipped disabled — thresholds need bench calibration |
 | Motor Currents dashboard panel | Complete |
-| Diagnostics panel (IMU, Pico link/firmware, angles and tracking error, Pi health, HDOP, waypoint distance, vision time, event log) | Complete — web dashboard and iOS app |
+| Diagnostics panel (IMU, Pico link/firmware, angles and tracking error, Pi health, HDOP, waypoint distance, vision time, event log) | Complete — web dashboard, iOS app and Windows app |
 | Manual-driving safety: client link watchdog (stops and stands if the dashboard/app goes quiet for 3 s), hold in place, re-identify legs | Complete — simulated, needs a bench check |
 | Mechanical build | In progress |
 | Custom PCB | In progress |
@@ -160,6 +166,7 @@ APEX/
 ├── ANSYS FEA/           # ANSYS Workbench structural rigidity analyses of components
 ├── Photos/              # CAD renders
 ├── iOS App/             # SwiftUI Mission Control app for iPhone
+├── Windows App/         # Python Mission Control app for Windows, builds to an .exe
 ├── README.md            # This file
 ├── TECHNICAL.md         # How it works: architecture, protocol, gait, control loop, vision, dashboard
 ├── HARDWARE.md          # Pi 5 buses and pins, config.txt, OLED, Pico boards, speaker
