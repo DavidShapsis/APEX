@@ -9,6 +9,20 @@ The iOS app's features in a desktop layout modeled on the Rocket Ground Station.
 
 `run_apex.bat` runs it from source instead.
 
+## If Windows blocks the app (Smart App Control)
+The built `.exe` is not code-signed, so Windows 11 Smart App Control may block it,
+and it has no way to allow a single app. Run the app from source instead: in this
+folder, double-click `run_apex.bat`. It starts the app with Python (from the
+`.venv` folder it creates on first run), not with the unsigned `.exe`. If the
+`.bat` itself is blocked, open Terminal in this folder and run:
+
+```
+.venv\Scripts\python.exe apex_launcher.py
+```
+
+The other option is turning Smart App Control off (Windows Security, App &
+browser control, Smart App Control settings, Off).
+
 ## Connect
 Join `APEXWifi` and open the app. The `auto` address tries 10.42.0.1, apex.local
 and robodog.local, each on port 80 and then 5000. The top bar shows whether the

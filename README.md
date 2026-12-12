@@ -118,7 +118,7 @@ More details, and a guide to installing it on your own phone, are coming soon.
 
 ## Windows App
 
-The [`Windows App/`](Windows%20App/) folder holds **APEX Mission Control** for Windows, a desktop version of the iOS app. It talks to the same Flask server, shows whether the laptop is on the `APEXWifi` network, and finds the robot automatically. Double-click `build_exe.bat` to build `dist\APEXMissionControl.exe`; see the [Windows App README](Windows%20App/README.md) for details.
+The [`Windows App/`](Windows%20App/) folder holds **APEX Mission Control** for Windows, a desktop version of the iOS app. It talks to the same Flask server, shows whether the laptop is on the `APEXWifi` network, and finds the robot automatically. Double-click `build_exe.bat` to build `dist\APEXMissionControl.exe`; see the [Windows App README](Windows%20App/README.md) for details. If Windows Smart App Control blocks the `.exe`, double-click `run_apex.bat` in that folder instead, which runs the app with Python.
 
 ---
 
