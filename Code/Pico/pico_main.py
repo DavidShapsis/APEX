@@ -7,6 +7,7 @@ from motor_control import JointController
 from mcp3208 import MCP3208
 from current_sense import CurrentSense, INVALID_RAW, SMOOTHING
 from contact_detect import TouchdownDetector
+from touchdown_learn import TouchdownLearner
 
 # ==============================================================================
 # LEG IDENTITY -- SET THIS BEFORE FLASHING. EVERY BOARD NEEDS A DIFFERENT VALUE.
@@ -51,7 +52,7 @@ PI_TIMEOUT_MS = 1000
 # pi5_main.EXPECTED_PICO_FW must match: a board that was missed in a reflash
 # then shows up as the wrong version instead of misbehaving quietly. Bump both
 # together whenever this firmware changes.
-FW_VERSION = 20261129
+FW_VERSION = 20261211
 # ==============================================================================
 
 # Belt reduction between each gearbox shaft and its joint: joint pulley teeth /
@@ -159,6 +160,28 @@ TOUCHDOWN_AMPS = {"roll": None, "pitch": None, "knee": None}
 touchdown = TouchdownDetector(
     sensors={"roll": roll_i, "pitch": pitch_i, "knee": knee_i},
     thresholds_amps=TOUCHDOWN_AMPS)
+
+# Self-calibrating touchdown detection (touchdown_learn.py). Nothing to set by
+# hand: the leg learns its own normal knee/pitch current and tracking error at
+# every gait tick from its first few clean steps, then keeps adapting. Reports
+# to the Pi (foothold_feedback.py reads them):
+#   TD,<leg>,<E|P|M>,<feature>,<roll>,<pitch>,<knee>,<ref roll>,<ref pitch>,<ref knee>
+#   TDCAL,<leg>,<steps learned>,<loaded knee A>        once, when warm-up ends
+# E = early contact mid-swing, P = plant (first tick on the ground ended
+# normally), M = miss (knee never took its usual load: no ground). <roll..knee>
+# are the measured angles; <ref ...> the commanded angles they should be
+# compared with, so the Pi can work out where the ground really was.
+#
+# TOUCHDOWN_ABORT False = report only: the leg keeps walking exactly as before.
+# Set it True to also abort on an early contact (same path as CONTACT above),
+# after the TD reports have been checked against reality.
+AUTO_TOUCHDOWN = True
+TOUCHDOWN_ABORT = False
+learner = TouchdownLearner(
+    features=(("knee_i", 0.3, False), ("pitch_i", 0.3, False),
+              ("knee_err", 2.0, True), ("pitch_err", 2.0, True)),
+    load_feature="knee_i")
+learner_buf = None      # the gait_buffer the learner's layout was taken from
 
 # Current report to the Pi (dashboard), over the gait UART:
 #   CUR,<leg>,<roll R>,<roll L>,<pitch R>,<pitch L>,<knee R>,<knee L>   in mA,
@@ -591,6 +614,41 @@ try:
                 uart.write(msg)
                 has_aborted = True
                 gait_buffer = []
+
+        # 2c. SELF-CALIBRATING TOUCHDOWN (touchdown_learn.py)
+        # Only while a walking cycle plays under power with a working ADC;
+        # anything else (ramps, recovery, Stop, an abort) drops the step in
+        # progress so it is never learned from.
+        if AUTO_TOUCHDOWN:
+            if gait_buffer and cycle_buffer and powered and not has_aborted and adc_ok:
+                if gait_buffer is not learner_buf:
+                    learner.set_gait([e[3] > 0.5 for e in gait_buffer])
+                    learner_buf = gait_buffer
+                ev = learner.update(current_step_index, (
+                    knee_i.amps, pitch_i.amps,
+                    current_targets[2] - knee_j.current_angle,
+                    current_targets[1] - pitch_j.current_angle))
+                if ev is not None:
+                    kind, feat = ev
+                    if kind == "R":
+                        uart.write("TDCAL,%d,%d,%.2f\n" % (
+                            LEG_ID, learner.steps_learned, learner.loaded_level()))
+                    else:
+                        ref = gait_buffer[learner.ref_index]
+                        uart.write("TD,%d,%s,%s,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f\n" % (
+                            LEG_ID, kind, feat, roll_j.current_angle,
+                            pitch_j.current_angle, knee_j.current_angle,
+                            ref[0], ref[1], ref[2]))
+                        if kind == "E" and TOUCHDOWN_ABORT:
+                            uart.write("CONTACT,%d,%s\n" % (LEG_ID, feat.split("_")[0]))
+                            msg = f"ABORTED,{roll_j.current_angle},{pitch_j.current_angle},{knee_j.current_angle}\n"
+                            uart.write(msg)
+                            has_aborted = True
+                            gait_buffer = []
+                            learner.pause()
+            else:
+                learner.pause()
+
         if gait_buffer and not has_aborted:
             elapsed = time.ticks_diff(time.ticks_ms(), last_step_time)
             if elapsed >= STEP_TICK_MS:

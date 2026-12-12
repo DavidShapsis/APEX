@@ -101,7 +101,7 @@ HIP_POS = dict(G.HIP_POSITIONS)
 LEG_FLIP_X = {leg: G.LEG_SIGN_X[leg] < 0 for leg in LEG_ORDER}
 LEG_FLIP_Y = {leg: G.LEG_SIGN_Y[leg] < 0 for leg in LEG_ORDER}
 
-# How much clearance the body centre should keep from the edge of the support
+# How much clearance the body center should keep from the edge of the support
 # triangle. Merely being inside it is not enough -- payload offset, the swinging
 # leg's own mass and uneven ground all eat into this.
 MIN_STABILITY_MARGIN_CM = 2.0
@@ -322,10 +322,10 @@ def _point_seg_dist(p, a, b):
 
 
 def stability_margin(frame):
-    """Signed cm from the body centre to the nearest support-polygon edge.
+    """Signed cm from the body center to the nearest support-polygon edge.
 
     Being inside the polygon at all is a low bar -- with the feet directly under
-    the hips the centre lands almost exactly on the diagonal between two of the
+    the hips the center lands almost exactly on the diagonal between two of the
     three planted feet, so the margin is what actually decides whether it tips.
     """
     feet = [frame['legs'][i]['foot_w'] for i in frame['planted']]
@@ -338,7 +338,7 @@ def stability_margin(frame):
 
 
 def stability(frame):
-    """True if the body centre sits inside the polygon of planted feet."""
+    """True if the body center sits inside the polygon of planted feet."""
     feet = [frame['legs'][i]['foot_w'] for i in frame['planted']]
     com = frame['body']
     if len(feet) < 3:
@@ -372,7 +372,7 @@ def report(frames, num_steps):
     stable = [stability(f) for f in frames]
     pct = 100.0 * sum(stable) / len(stable)
     print(f"  Statically stable     : {pct:.1f}% of the cycle")
-    print(f"  {'PASS' if pct > 99.9 else 'FAIL'}  centre of mass inside support polygon")
+    print(f"  {'PASS' if pct > 99.9 else 'FAIL'}  center of mass inside support polygon")
 
     marg = [stability_margin(f) for f in frames]
     worst, mean = min(marg), sum(marg) / len(marg)
@@ -381,7 +381,7 @@ def report(frames, num_steps):
     print(f"  {'PASS' if roomy else 'WARN'}  margin at least {MIN_STABILITY_MARGIN_CM:.1f} cm")
     if not roomy:
         print(f"         {worst*10:.0f} mm is inside the polygon but on a knife edge. With the")
-        print("         feet under the hips the centre sits on the support diagonal, so")
+        print("         feet under the hips the center sits on the support diagonal, so")
         print("         payload offset, leg mass or uneven ground will tip it. The fix is")
         print("         a lateral body shift toward the supporting tripod before each lift.")
 

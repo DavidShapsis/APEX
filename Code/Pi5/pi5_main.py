@@ -82,6 +82,15 @@ except Exception as _tof_err:
     TerrainGuard = TerrainState = ToFCamera = Foothold = TerrainLog = None
     print(f"[TOF] terrain check unavailable: {_tof_err}")
 
+# Ground height measured by the feet (foothold_feedback.py), from the Picos'
+# self-calibrating touchdown reports (TD / TDCAL lines). Independent of the
+# ToF code; same rule: a broken import degrades to "no feedback".
+try:
+    from foothold_feedback import FootholdFeedback
+except Exception as _feet_err:
+    FootholdFeedback = None
+    print(f"[FEET] foothold feedback unavailable: {_feet_err}")
+
 class RobotMode:
     """What the operator asked for. Only nav_mode_callback writes this."""
     MANUAL = 0
@@ -170,7 +179,7 @@ RAMP_STEPS = 40
 STANCE_PUSH = 0.0
 
 # How far the body leans toward the supporting tripod before each lift. Without
-# it the centre of mass rides the support triangle's edge with ~4 mm of margin;
+# it the center of mass rides the support triangle's edge with ~4 mm of margin;
 # 2 cm takes that to ~2.2 cm. Costs foot workspace, so do not inflate it.
 BODY_SHIFT_CM = 2.0
 # During a turn the feet arc off their nominal positions, which the 2 cm lean no
@@ -231,7 +240,7 @@ CONTROL_LOOP_STALE_S = 0.5
 # Must match FW_VERSION in Pico/pico_main.py. A leg reporting anything else
 # (or nothing -- firmware too old to report it) was missed in a reflash; it is
 # logged and flagged on the dashboard.
-EXPECTED_PICO_FW = 20261129
+EXPECTED_PICO_FW = 20261211
 
 # Event log for the dashboard: the last EVENT_LOG_LEN STALL / CONTACT / ABORTED
 # lines, with the time, leg and joint. Codes go into the status message.
@@ -266,7 +275,7 @@ LEG_POSE_MAX_AGE_S = 1.0
 RAMP_START_TOL_DEG = 5.0
 
 # --- Body-twist steering ---
-# Steering is by yawing the body (each foot arcs about the body centre), not by
+# Steering is by yawing the body (each foot arcs about the body center), not by
 # differential stride length. See ik_and_gait.body_twist_xy_path.
 #
 # MAX_YAW_PER_CYCLE: commanded body yaw at a full turn, per gait cycle. One
@@ -579,13 +588,13 @@ class PiQuadrupedController(Node):
         TURN_BODY_SHIFT_CM) because the arced feet need more margin.
 
         Steering is by yaw, not differential stride -- each foot arcs about the
-        body centre (see ik_and_gait.body_twist_xy_path), which is what pulls the
+        body center (see ik_and_gait.body_twist_xy_path), which is what pulls the
         hip-roll joint into the turn. `yaw_deg == 0` reproduces the old
         straight-line gait exactly.
 
         On top of the twist:
 
-          * body sway, phased with the lift sequence, so the centre of mass stays
+          * body sway, phased with the lift sequence, so the center of mass stays
             inside the support triangle instead of riding its edge;
           * differential leg height from the IMU, which actually levels the body
             (a common offset on all four legs only translates it).
@@ -1968,6 +1977,15 @@ def main():
     else:
         disp.line("Avoidance      no lib")
 
+    # Foot-measured ground. Starts at the ride height (STAND_HEIGHT) and
+    # learns from every touchdown; feet.summary() / feet.plant_height_cm(leg).
+    feet = None
+    if FootholdFeedback is not None:
+        try:
+            feet = FootholdFeedback(ride_height_cm=STAND_HEIGHT)
+        except Exception as e:
+            print(f"[FEET] failed to start foothold feedback: {e}")
+
     # ToF terrain check. Its own CSI camera and its own worker thread (project,
     # map and foothold checks, a few ms per frame); the control loop only reads
     # the latest result. A missing SDK or unplugged camera boots without it.
@@ -2534,6 +2552,8 @@ def main():
                         continue
                     if controller.handle_pi_link_lost(line):
                         continue
+                    if feet is not None and feet.handle_line(line):
+                        continue
                     if line.startswith("NOTHOMED,"):
                         # The Pico dropped a motion frame because it has no
                         # encoder zero (it reset, or was never homed).
@@ -2598,6 +2618,9 @@ def main():
                         if audio_engine is not None:
                             audio_engine.play(os.path.join(WAV_DIR, "abort_sound.wav"))
                         controller.handle_recovery(line, s)
+
+                if feet is not None and feet.has_data():
+                    _log_every("feet", "[FEET] " + feet.summary(), every_s=30.0)
 
                 # Dashboard / app link watchdog and re-identify (see methods).
                 controller.check_client_link()

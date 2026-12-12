@@ -140,7 +140,7 @@ class JointController:
             self.enc_b.irq(trigger=Pin.IRQ_RISING | Pin.IRQ_FALLING, handler=self._isr_ref, hard=True)
         except TypeError:
             # Firmware build without hard pin IRQs: fall back to the old
-            # behaviour rather than refusing to boot. enc_errors will then
+            # behavior rather than refusing to boot. enc_errors will then
             # climb under load, which is the signal to update MicroPython.
             self.hard_irq = False
             self.enc_a.irq(trigger=Pin.IRQ_RISING | Pin.IRQ_FALLING, handler=self._isr_ref)

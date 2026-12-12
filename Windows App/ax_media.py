@@ -140,7 +140,7 @@ $w.Stop()
 
 
 def laptop_location():
-    """(lat, lon, accuracy in metres) from Windows location services. Raises
+    """(lat, lon, accuracy in meters) from Windows location services. Raises
     RuntimeError with a readable message."""
     if sys.platform != "win32":
         raise RuntimeError("Laptop location is only available on Windows.")

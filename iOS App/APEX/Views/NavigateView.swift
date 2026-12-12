@@ -66,7 +66,7 @@ struct RouteMapCard: View {
     @State private var trackHeading: Double = 0      // last heading applied while tracking
     @State private var trackCenter: CLLocationCoordinate2D?
 
-    // Map zoom, as camera distance in metres. Tune these to taste.
+    // Map zoom, as camera distance in meters. Tune these to taste.
     private static let fitDistance: CLLocationDistance = 150               // Fit button and Track mode
     private static let startDistance: CLLocationDistance = fitDistance * 2 // first view, a bit wider than Fit
     private static let trackPitch: Double = 0                              // 0 = straight down; try 45 for a chase view

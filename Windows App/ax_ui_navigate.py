@@ -371,7 +371,7 @@ class NavigateMixin:
             if heading is None:
                 heading = self.map.heading_up
             last = self._track_last
-            # ignore compass jitter (3 degrees) and GPS noise (about half a metre)
+            # ignore compass jitter (3 degrees) and GPS noise (about half a meter)
             if (last is None or abs((heading - last[1] + 180) % 360 - 180) >= 3
                     or abs(robot[0] - last[0][0]) + abs(robot[1] - last[0][1]) > 5e-6):
                 self._track_last = (robot, heading)

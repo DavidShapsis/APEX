@@ -2,7 +2,7 @@ import SwiftUI
 import UIKit
 
 // APEX red/black theme, same tokens as dashboard_page.py.
-// Colour semantics: red = engaged/live, dark grey = idle, amber = degraded.
+// Color semantics: red = engaged/live, dark grey = idle, amber = degraded.
 
 extension Color {
     static let apexBG = Color(red: 8 / 255, green: 8 / 255, blue: 10 / 255)

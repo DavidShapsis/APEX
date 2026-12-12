@@ -563,7 +563,7 @@ class RobodogStreamer(Node):
                 'waypoint_index': wp_index,
                 'waypoint_total': wp_total,
                 'route_complete': wp_total > 0 and wp_index >= wp_total,
-                # Metres to the waypoint being driven to; null without a fix or a route.
+                # Meters to the waypoint being driven to; null without a fix or a route.
                 'distance_to_waypoint_m': s.get('wp_dist_m'),
                 # The last route sent from the dashboard or app.
                 'waypoints': [{'lat': w[0], 'lon': w[1]} for w in self.waypoints],

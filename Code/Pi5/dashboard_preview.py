@@ -219,7 +219,7 @@ class MockRobot:
 
     def _avoid_sim(self):
         """Walks the avoidance state machine through a plausible detour so all
-        five states, colours and stride values actually appear in the readout.
+        five states, colors and stride values actually appear in the readout.
         Only runs while walking with avoidance on."""
         script = [
             (AVOID_CLEAR,    0,   100, 6),

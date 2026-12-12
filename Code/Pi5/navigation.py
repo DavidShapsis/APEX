@@ -241,7 +241,7 @@ class Navigator:
     dashboard, so every access is under a lock -- the control loop reads it at
     ~100 Hz while a ROS executor thread may be rewriting it."""
 
-    # How close counts as "arrived", metres.
+    # How close counts as "arrived", meters.
     ARRIVE_RADIUS_M = 4.0
 
     def __init__(self, waypoints=None):
@@ -296,7 +296,7 @@ class Navigator:
     # -- guidance ---------------------------------------------------------
 
     def distance_to_active(self, curr_lat, curr_lon):
-        """Metres to the waypoint currently being driven to, or None when there
+        """Meters to the waypoint currently being driven to, or None when there
         is none. Read-only, for display: unlike calculate_nav it never advances
         the route, so it is safe to call in manual mode too."""
         with self._lock:

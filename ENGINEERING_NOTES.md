@@ -232,7 +232,7 @@ pack-voltage work, so it was merged by hand rather than unzipped.
 | The depth map was inverted whenever the bottom of the frame read farther than the top — i.e. when an obstacle filled the upper frame | No per-frame flip; the model's convention is `DEPTH_NEAR_IS_LARGE`, and a persistent mismatch only logs a warning | — |
 | `vision_obstacle.py --live 0` passed `"0"` as a file name | Digit strings become a camera index | — |
 | `single_leg_test.py` sent a gait at startup with no homing | HOME / START / RELAX on its page; START ramps into the gait | — |
-| Body centre outside the feet on the ground 60–78 ms per cycle, between ticks; the lean jumped 4–8 cm in one 90 ms tick | 26-step gait, 5-sample swing (`GAIT_STEPS` / `SWING_STEPS` in `ik_and_gait.py`, one setting); uneven phase offsets give the four-feet-down time to the two diagonal crossings (3 ticks each); the lean moves in straight lines, never jumps | `gait` 60–78 ms outside → 0; margin ≥ +2.44 cm; largest one-tick lean change 1.3–2.7 cm; passes the 0.5 g friction check straight and turning; knee ≤ 61% of free speed; 5.3 cm/s |
+| Body center outside the feet on the ground 60–78 ms per cycle, between ticks; the lean jumped 4–8 cm in one 90 ms tick | 26-step gait, 5-sample swing (`GAIT_STEPS` / `SWING_STEPS` in `ik_and_gait.py`, one setting); uneven phase offsets give the four-feet-down time to the two diagonal crossings (3 ticks each); the lean moves in straight lines, never jumps | `gait` 60–78 ms outside → 0; margin ≥ +2.44 cm; largest one-tick lean change 1.3–2.7 cm; passes the 0.5 g friction check straight and turning; knee ≤ 61% of free speed; 5.3 cm/s |
 | PID output jumped 0 → 80% at the 1° deadband edge; a loaded knee limit-cycled on it | Output ramps from 0 at 1° to the full value at 1.5° (`DEADBAND_RAMP_DEG`) | `hold` knee drive switching on/off 72×/s → 0; walking tracking unchanged, full duty 11% → 9% (both measured on the 24-step gait; 8% at 26) |
 | Touchdown abort false-tripped at the 3.0 A placeholders | Ships disabled (`None`) until calibrated | `walk` with 3.0 A: trips on the first swing |
 | No way to see the IMU, a missed reflash, or how well each leg tracks | Dashboard **Diagnostics** panel: live IMU roll/pitch; per leg, link age, firmware version (Pico `FW_VERSION` vs Pi `EXPECTED_PICO_FW`), encoder errors, angles, tracking error. Appended to the status message and `/api/state`; older dashboards and the iOS app ignore the new fields | checked in headless Chrome against `dashboard_preview.py` |
@@ -475,7 +475,7 @@ other, so it re-aligns the gait tick across legs and stops them free-running
 apart. Verified in the wire simulation: all four legs keep the same index across
 a re-send and exactly one leg is still airborne immediately after.
 
-Note this is also *safer* for phase than the old behaviour. Previously, if one
+Note this is also *safer* for phase than the old behavior. Previously, if one
 leg missed a frame, the three that received it reset to 0 while the fourth kept
 counting — a real desync. Now a leg that misses a frame simply keeps its place.
 
@@ -629,7 +629,7 @@ was fine — the figure was cleanly segmented — the costmap was wrong.
 For a forward-facing camera on flat ground, the distance to the ground at image
 row `r` goes as `1/(r - horizon)`, so the inverse depth the model emits ramps
 smoothly from far at the top of the frame to near at the bottom. The bottom of
-the ROI is therefore *always* near: it is the ground half a metre in front of the
+the ROI is therefore *always* near: it is the ground half a meter in front of the
 feet. `NEAR_THRESH = 0.55` flagged that ground everywhere. Reproduced on a
 synthetic scene built from the flat-ground equation: **bare open ground scored
 0.42 in every bin** against a 0.25 block threshold.
@@ -645,7 +645,7 @@ something filling a column top to bottom, leaving no contrast to find.
 | scene | before | after |
 |---|---|---|
 | open ground | `#########` | `.........` |
-| figure dead centre | `#########` | `....#....` |
+| figure dead center | `#########` | `....#....` |
 | figure on the right | `#########` | `.......#.` |
 | wall filling the view | `#########` | `#########` |
 
@@ -717,8 +717,8 @@ frame — rather than scenic stills. Two results are worth carrying forward:
   measures 26.7°, which against the 72 cm body is 47 cm at 1 m, 71 cm at 1.5 m,
   95 cm at 2 m — genuinely too tight near, fine further out. A good illustration
   of the range-dependence limitation above: the costmap has no depth axis, so it
-  cannot express "tight now, fine in a metre" and halts instead.
-- **A low cardboard box on paving, several metres out, is missed.** Too few
+  cannot express "tight now, fine in a meter" and halts instead.
+- **A low cardboard box on paving, several meters out, is missed.** Too few
   pixels clear `OBSTACLE_MARGIN` for its bin to reach `BLOCK_FRAC`. It would be
   seen on approach. Low obstacles at distance are the weak spot, with the
   `ABORTED` foot-contact path as the only backstop.
@@ -1075,7 +1075,7 @@ one side needs its motor polarity flipped. Manual per-board setting, like `LEG_I
 straight.** Verified: `build_gait` commands FL ≡ FR and RL ≡ RR joint-for-joint
 at `yaw_deg == 0`, so `reverse` does the entire left/right mirror. But a **turn**
 commands left ≠ right — a body spin rotates every foot the *same* angular
-direction about the centre, which is a rotation between the two sides, not a
+direction about the center, which is a rotation between the two sides, not a
 reflection, so `reverse` alone cannot produce it. `body_twist_xy_path` converts
 the arc into each leg's own local frame with `LEG_SIGN_X`, and `reverse` then
 maps that to physical motion. The turn *kinematics* are verified in
@@ -1266,7 +1266,7 @@ is divergent rather than merely wrong.
 ### RESOLVED — body shift, phased with the lift sequence
 
 > **Lean timing changed 2026-11-29.** The stepped lean described here switched
-> sides in a single tick, and between ticks the body centre left the support area
+> sides in a single tick, and between ticks the body center left the support area
 > 60–78 ms per cycle. It now moves in straight lines, with the diagonal crossings
 > given 3 ticks of four-feet-down time by uneven phase offsets -- see
 > [RESOLVED — 2026-11-29 safety fixes](#resolved-2026-11-29-safety-fixes) and
@@ -1274,10 +1274,10 @@ is divergent rather than merely wrong.
 > 20-step layout.
 
 The sim reported 100% "statically stable" but that was a binary in/out test hiding
-the real number: the **margin** — distance from the body centre to the nearest edge
+the real number: the **margin** — distance from the body center to the nearest edge
 of the support triangle — had a worst case of **+0.42 cm** at 67.5 × 53 cm. The cause
 is geometric: with feet directly under the hips, lifting one leg leaves a triangle
-whose hypotenuse runs corner-to-corner *through* the body centre, on the edge by
+whose hypotenuse runs corner-to-corner *through* the body center, on the edge by
 construction. 4 mm gets consumed instantly by payload offset, the swinging leg's own
 mass, or any ground unevenness.
 
@@ -1484,7 +1484,7 @@ yawed. The hip-roll joint did almost nothing during a turn. `GaitPath`'s
 without ever yawing it.
 
 Now: `ik_and_gait.body_twist_xy_path()` takes a forward stride **and** a yaw per
-cycle. Each planted foot arcs about the body centre — its neutral (hip) position
+cycle. Each planted foot arcs about the body center — its neutral (hip) position
 rotated `± yaw/2` across the stroke — so the four feet phased together drive the
 body through a real rotation, with the hip-roll joint carrying the lateral part
 of each arc (this is how CHAMP / MIT-Cheetah-lineage controllers turn).
@@ -1514,7 +1514,7 @@ turn in ~17 s, joint rate ≤ 61%.)
   un-cancelled translation — measured 3–8 cm of drift over a 53° spin, and
   slightly asymmetric left vs right (the front-leg mirror). Nav recomputes the
   bearing from GPS every cycle so it self-corrects; a true zero-drift spin would
-  need the arc centred on the support-triangle centroid, not the body centre.
+  need the arc centered on the support-triangle centroid, not the body center.
 - *`direction_angle` in `GaitPath` is now dead* for production (still used by
   `gait_testing3.py`). Left in place; `build_gait` no longer calls `GaitPath`
   for the gait itself, only `swing_steps()` uses it (for the lift schedule).
@@ -1962,7 +1962,7 @@ than gain tuning.
 ### Minor: stale target for one tick
 
 > **RESOLVED 2026-11-29:** committing a new trajectory now sets `current_targets`
-> to its first entry at once. The description below is the old behaviour.
+> to its first entry at once. The description below is the old behavior.
 
 `pico_main.py` resets `current_step_index = 0` when a frame completes, but
 `current_targets` isn't refreshed until the next `STEP_TICK_MS` tick (90 ms) — so the
@@ -2219,7 +2219,7 @@ constant so any roll movement is lateral placement and nothing else:
 Freeze the roll joint at its mid-stroke value and re-solve the FK and the foot
 lands up to **3.20 cm off its commanded arc** — that displacement is roll's
 doing and nothing else's. Direction is right too: the feet sweep −10° about the
-body centre for a left (CCW) turn and +10° for a right, i.e. opposite the body,
+body center for a left (CCW) turn and +10° for a right, i.e. opposite the body,
 which is what yaws it.
 
 **Do not read the raw roll sweep across the whole cycle as steering.** Over a

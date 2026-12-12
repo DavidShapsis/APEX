@@ -151,7 +151,7 @@ The [`Windows App/`](Windows%20App/) folder holds **APEX Mission Control** for W
 
 ## Future Upgrades
 
-- **Terrain-aware foothold selection:** add a forward-facing time-of-flight depth camera (such as the Arducam ToF camera) on the front of the body, pitched down, to build a height map of the terrain ahead and choose accurate foothold locations. This requires registering each depth frame using the IMU and leg odometry, then feeding an elevation map into the gait planner.
+- **Terrain-aware foothold selection:** add a forward-facing time-of-flight depth camera (such as the Arducam ToF camera) on the front of the body, pitched down, to build a height map of the terrain ahead and choose accurate foothold locations. This requires registering each depth frame using the IMU and leg odometry, then feeding an elevation map into the gait planner. Setup steps are in [HARDWARE.md](HARDWARE.md#tof-depth-camera-arducam-b0410).
  
 ---
  

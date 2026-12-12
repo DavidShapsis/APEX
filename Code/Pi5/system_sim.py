@@ -26,7 +26,7 @@ against simulated hardware on a shared virtual clock:
     PWM chopping the firmware has to smooth is there too).
 
 The motor/load model is deliberately crude. Trust it for protocol, timing,
-phase, state-machine and safety-logic behaviour; treat absolute tracking error
+phase, state-machine and safety-logic behavior; treat absolute tracking error
 and currents as indicative only.
 
     python system_sim.py gait           # sub-tick gait stability (no threads, fast)
@@ -602,7 +602,8 @@ class PicoSim:
         mods = {'machine': self.make_machine(), 'time': self.make_time(), 'struct': struct,
                 'sys': fake_sys}
         bi = self._builtins(mods)
-        for name in ('mcp3208', 'current_sense', 'contact_detect', 'motor_control'):
+        for name in ('mcp3208', 'current_sense', 'contact_detect', 'touchdown_learn',
+                     'motor_control'):
             self._load_module(name, mods, bi)
         path = os.path.join(PICO_DIR, 'pico_main.py')
         with open(path) as f:
@@ -737,6 +738,7 @@ class Sim:
         CLOCK_REF[:] = [self.clock]
         self.verbose = verbose
         self.events = []
+        self.td_lines = []          # (t, 'TD,...') from touchdown_learn
         self.links = {}
         self.picos = {}
         port_map = {}
@@ -885,8 +887,12 @@ class Sim:
                             c.moved_since_home[leg] = False
                     self.note(f'{G.LEG_NAMES[leg]} homed')
                     continue
-                if line.startswith(('STALL,', 'CONTACT,', 'ADCFAULT,')):
+                if line.startswith(('STALL,', 'CONTACT,', 'ADCFAULT,', 'TDCAL,')):
                     self.note(f'{s.port}: {line}')
+                    continue
+                if line.startswith('TD,'):
+                    # Self-calibrating touchdown reports (touchdown_learn.py).
+                    self.td_lines.append((self.clock.now, line))
                     continue
                 if line.startswith('ABORTED'):
                     self.note(f'{s.port}: {line[:60]}')
@@ -1878,15 +1884,42 @@ def scenario_gait(args):
         r = gait_subtick(**kw)
         print(f'  {name:36s} {r["tick"]:+8.2f}  {r["sub"]:+8.2f}  {r["neg_ms"]:6.0f} ms  '
               f'{r["jump"]:7.2f} cm  {r["friction"]:8.2f}  {100 * r["rate"]:7.0f} %  {r["speed"]:5.1f} cm/s')
-    print('  "COM out" = time per cycle the body centre is outside the polygon of feet that')
+    print('  "COM out" = time per cycle the body center is outside the polygon of feet that')
     print('  are actually on the ground; "lean step" = largest one-tick change of the body')
     print('  lean; "friction" = time the largest lean move needs at 0.5 g of foot friction')
     print('  divided by the time it is given (above 1 the body lags the command); "peak')
     print('  rate" = worst joint rate as % of that motor\'s free speed.')
 
 
+def scenario_touchdown(args):
+    """Self-calibrating touchdown (touchdown_learn.py) on flat simulated
+    ground: every leg must finish its warm-up, report a plant every step, and
+    raise no early-contact or miss. The reports then go through
+    foothold_feedback.py, which should read the ground as flat."""
+    import collections
+    from foothold_feedback import FootholdFeedback
+    sim = Sim(touchdown=False, verbose=args.verbose)
+    sim.run_scenario(lambda s: _walk_body(s, straight_s=35.0, turn_s=15.0))
+    print('\n== touchdown: 35 s straight + 15 s at +45 on flat ground ==')
+    cal = [m for t, m in sim.events if 'TDCAL' in m]
+    print(f'  warm-up finished on {len(cal)}/4 legs')
+    kinds = collections.Counter(line.split(',')[2] for t, line in sim.td_lines)
+    print(f'  reports: plants {kinds.get("P", 0)}, early contacts {kinds.get("E", 0)}, '
+          f'misses {kinds.get("M", 0)}  (flat ground: want 0 early contacts and misses)')
+    fb = FootholdFeedback(ride_height_cm=getattr(sim.P, 'STAND_HEIGHT', 36.0),
+                          logger=lambda m: None)
+    for t, line in sim.td_lines:
+        fb.handle_line(line, now=t)
+    for leg in G.LEG_ORDER:
+        print(f'  {G.LEG_NAMES[leg]:<12} ground {fb.ground_dz_cm(leg):+.2f} cm  '
+              f'plant z {fb.plant_height_cm(leg):.2f} cm  (n={fb.samples(leg)})')
+    _print_events(sim)
+    return sim
+
+
 SCENARIOS = {
     'gait': scenario_gait,
+    'touchdown': scenario_touchdown,
     'walk': scenario_walk,
     'stand-twice': scenario_stand_twice,
     'stop-stand': scenario_stop_stand,

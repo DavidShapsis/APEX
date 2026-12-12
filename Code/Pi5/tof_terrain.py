@@ -19,7 +19,7 @@ Pipeline
 Why a map and not a per-frame check
     The camera sits on the nose and looks forward and down. The front feet land
     BEHIND the nose (hip at +33.75 cm, touchdown about +38.75 to +51 cm from the
-    body centre; the nose is at +47.5 cm), so the camera can never see where a
+    body center; the nose is at +47.5 cm), so the camera can never see where a
     foot is about to land in the frame it is landing in. It sees that ground a
     second or two earlier, further ahead. The ElevationMap keeps what was seen
     in a fixed ground ("odometry") frame, the Odometry integrates the commanded
@@ -101,7 +101,7 @@ PIXEL_STEP = 2
 
 # --- Mount: MEASURE THESE ON THE ROBOT ---------------------------------------
 # Body frame: +X right, +Y forward (same as ik_and_gait), +Z up, origin on the
-# ground under the body centre when standing level. The nose of the 950 mm
+# ground under the body center when standing level. The nose of the 950 mm
 # shell is at +47.5 cm. Run --coverage after changing these.
 MOUNT_X_CM = 0.0
 MOUNT_Y_CM = 47.5
@@ -125,7 +125,7 @@ MAP_SIZE_CM = 400.0
 # A cell's estimate is a running mean over at most this many frames, so it
 # keeps adapting if odometry drifts instead of freezing on old data.
 MAX_CELL_WEIGHT = 10.0
-# The grid is shifted (not cleared) once the body is this far off its centre.
+# The grid is shifted (not cleared) once the body is this far off its center.
 RECENTER_CM = 100.0
 # Height registration. The odometry has no height, and every frame measures
 # heights from the ground the robot stands on NOW, so once it has climbed a
@@ -161,7 +161,7 @@ STRIDE_CANDIDATES = (1.0, 0.75, 0.5, 0.25, 0.0)
 # no faster than this, until it has been seen.
 UNKNOWN_STRIDE_SCALE = 0.5
 # Rear feet land in ground the front of the robot already crossed, so an
-# unmapped rear touchdown (only happens in the first metre) does not slow it.
+# unmapped rear touchdown (only happens in the first meter) does not slow it.
 REAR_UNKNOWN_OK = True
 # Slowing down is immediate; speeding back up waits this long, so a hazard at
 # the edge of a band cannot make the stride flicker every frame.
@@ -489,7 +489,7 @@ class DepthProjector:
         ok = np.isfinite(z) & (z >= MIN_RANGE_CM) & (z <= MAX_RANGE_CM)
         cam_pts = self._rays[ok] * z[ok, None]
         body = cam_pts @ self.mount.rotation().T + self.mount.position
-        # Level it: rotate about the body centre at hip height.
+        # Level it: rotate about the body center at hip height.
         pivot = np.array([0.0, 0.0, self.stand_height_cm])
         level = (body - pivot) @ attitude_rotation(roll_deg, pitch_deg).T + pivot
         inside = ((np.abs(level[:, 0]) < SELF_BOX_X_CM)
@@ -524,7 +524,7 @@ class ElevationMap:
         return ij[..., 0], ij[..., 1]         # column (x), row (y)
 
     def recenter(self, xy, threshold_cm=RECENTER_CM):
-        """Shift the grid by whole cells so `xy` is near its centre, keeping
+        """Shift the grid by whole cells so `xy` is near its center, keeping
         everything that is still inside."""
         off = np.asarray(xy, dtype=np.float64) - self.center
         if np.all(np.abs(off) < threshold_cm):
@@ -597,7 +597,7 @@ class ElevationMap:
         return out
 
     def disk_offsets(self, r_in_cm, r_out_cm):
-        """Cell-centre offsets (M, 2) with r_in <= |d| <= r_out."""
+        """Cell-center offsets (M, 2) with r_in <= |d| <= r_out."""
         k = int(math.ceil(r_out_cm / self.cell))
         g = np.arange(-k, k + 1) * self.cell
         dx, dy = np.meshgrid(g, g)
@@ -1067,7 +1067,7 @@ class TerrainGuard:
 
 
 def _rotate(xy, ang_rad):
-    """Body-frame point rotated CCW about the body centre."""
+    """Body-frame point rotated CCW about the body center."""
     c, s = math.cos(ang_rad), math.sin(ang_rad)
     return np.array([c * xy[0] - s * xy[1], s * xy[0] + c * xy[1]])
 
@@ -1424,7 +1424,7 @@ def _coverage(mount=None):
     pts = DepthProjector(cam.intrinsics, mount).project(cam.read().depth_cm)
     print(f"Mount: x={mount.position[0]:.1f} y={mount.position[1]:.1f} "
           f"z={mount.position[2]:.1f} cm, pitched {mount.pitch_down_deg:.0f} deg down")
-    for name, x in (("centre line", 0.0), ("left feet", HIP_POSITIONS[0][0]),
+    for name, x in (("center line", 0.0), ("left feet", HIP_POSITIONS[0][0]),
                     ("right feet", HIP_POSITIONS[1][0])):
         band = pts[np.abs(pts[:, 0] - x) < FOOT_RADIUS_CM]
         if len(band):

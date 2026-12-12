@@ -12,7 +12,7 @@ Pipeline
     frame -> depth map -> per-bin obstacle costmap -> committed steering decision
 
 The depth model is Depth-Anything-V2-Small in ONNX form, pretrained -- nothing
-here is trained. It emits *relative* inverse depth (bright = near), not metres,
+here is trained. It emits *relative* inverse depth (bright = near), not meters,
 which is why every threshold below is a normalised 0..1 value tuned by eye
 rather than a distance.
 
@@ -91,7 +91,7 @@ BLOCK_FRAC = 0.25       # fraction of a bin flagged before it counts as blocked
 # about why. For a forward-facing camera on flat ground, distance to the ground
 # at image row r goes as 1/(r - horizon), so the inverse depth the model emits
 # ramps smoothly from far at the top of the frame to near at the bottom. The
-# bottom of the ROI is therefore ALWAYS "near" -- it is the ground half a metre
+# bottom of the ROI is therefore ALWAYS "near" -- it is the ground half a meter
 # in front of the feet. A single threshold across the band flags that ground as
 # an obstacle: measured on a synthetic scene matching a real capture, bare open
 # ground scored 0.42 in every bin against a 0.25 block threshold, i.e. "fully
@@ -103,7 +103,7 @@ BLOCK_FRAC = 0.25       # fraction of a bin flagged before it counts as blocked
 #
 # A useful side effect: because the reference is drawn from the row itself, a
 # uniform slope shifts the whole row together and is NOT flagged. Only localised
-# protrusions are, which is the desired behaviour on terrain.
+# protrusions are, which is the desired behavior on terrain.
 
 # Percentile of each row used as its ground reference. Deliberately below the
 # median, biasing toward the far side, so a wide object cannot drag the
@@ -113,7 +113,7 @@ GROUND_REF_PCT = 30.0
 
 # How much nearer than its row's reference a pixel must read to count as an
 # obstacle, in normalised depth. Measured insensitive between 0.05 and 0.25 on
-# the test scenes (all isolated a centred figure identically), so this is a
+# the test scenes (all isolated a centered figure identically), so this is a
 # comfortable middle rather than a knife edge.
 OBSTACLE_MARGIN = 0.12
 
@@ -393,10 +393,10 @@ class AvoidancePlanner:
         self.block_frac = block_frac
         self.corridor_half = max(0, corridor_bins // 2)
         self.inflate_bins = max(0, inflate_bins)
-        # Bin CENTRES, matching how costmap_from_depth actually slices the
+        # Bin CENTERS, matching how costmap_from_depth actually slices the
         # image: array_split makes n equal columns, so column i covers
-        # [-fov/2 + w*i, -fov/2 + w*(i+1)] and its centre is half a width in.
-        # linspace(-fov/2, fov/2, n) would put the outermost centres at the very
+        # [-fov/2 + w*i, -fov/2 + w*(i+1)] and its center is half a width in.
+        # linspace(-fov/2, fov/2, n) would put the outermost centers at the very
         # edge of the view and space them fov/(n-1) apart, overstating every
         # bin's angle by up to half a bin.
         bin_w = fov_deg / n_bins
@@ -417,7 +417,7 @@ class AvoidancePlanner:
         self.escape_deg = 0.0
         # When the whole field of view last became clear. Distinct from
         # state_since: the release timer must start when the obstacle actually
-        # leaves the frame, not when the centre corridor first opened up.
+        # leaves the frame, not when the center corridor first opened up.
         self.all_clear_since = None
 
     # -- helpers ------------------------------------------------------------
@@ -444,7 +444,7 @@ class AvoidancePlanner:
         return mask
 
     def _corridor_clear(self, mask, i):
-        """Is a body-width corridor centred on bin i passable?
+        """Is a body-width corridor centered on bin i passable?
 
         Bins whose corridor runs off the edge of the frame are rejected rather
         than truncated -- clearance that was never observed is not clearance.
@@ -522,8 +522,8 @@ class AvoidancePlanner:
         # anything actually still visible", and inflating it would let a single
         # obstacle at the frame edge keep the detour alive indefinitely.
         #
-        # An obstacle that has only just left the centre corridor is ~15 deg off
-        # axis, which at 2 m is barely half a metre of lateral gap -- driving
+        # An obstacle that has only just left the center corridor is ~15 deg off
+        # axis, which at 2 m is barely half a meter of lateral gap -- driving
         # straight at that point still clips it. The detour is not over until
         # nothing is in view at all.
         view_clear = not bool(np.any(cost >= self.block_frac))
@@ -788,8 +788,8 @@ class ObstacleAvoider:
             y0, y1 = int(h * ROI_TOP), int(h * ROI_BOTTOM)
             for i, c in enumerate(cost):
                 x0, x1 = int(i * w / len(cost)), int((i + 1) * w / len(cost))
-                colour = (0, 0, 255) if c >= BLOCK_FRAC else (0, 200, 0)
-                cv2.rectangle(out, (x0, y0), (x1, y1), colour, 2)
+                color = (0, 0, 255) if c >= BLOCK_FRAC else (0, 200, 0)
+                cv2.rectangle(out, (x0, y0), (x1, y1), color, 2)
             if decision is not None:
                 label = (f"{decision.state} {decision.steer_deg:+.0f}deg "
                          f"x{decision.stride_scale:.2f}  {ms:.0f}ms")
@@ -847,7 +847,7 @@ def _synthetic_scenes(h=480, w=640, horizon_frac=0.42):
 
     return [
         ("open ground", ground(), lambda c: not (c >= BLOCK_FRAC).any()),
-        ("figure dead centre", upright(ground(), w // 2, 38, 400, 150),
+        ("figure dead center", upright(ground(), w // 2, 38, 400, 150),
          lambda c: c[N_BINS // 2] >= BLOCK_FRAC and not (c[:2] >= BLOCK_FRAC).any()
          and not (c[-2:] >= BLOCK_FRAC).any()),
         ("figure on the right", upright(ground(), int(w * 0.83), 38, 400, 150),

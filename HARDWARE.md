@@ -3,6 +3,7 @@
 Where every wire on the Raspberry Pi 5 40‑pin header goes, how to add the
 1.3" SH1106 OLED that `Code/Pi5/boot_display.py` drives, and how each leg's
 Pico reads its motor currents ([Leg boards](#leg-boards-pico-pins-and-current-sensing)).
+The optional ToF depth camera has its own section ([ToF camera](#tof-depth-camera-arducam-b0410)).
 
 > The OLED is **optional**. `boot_display.py` degrades to stdout if the panel or
 > the `luma.oled` library is missing, so nothing here is required to run the
@@ -248,6 +249,141 @@ Calibrate each divider once: measure the pack with a multimeter, compare with
 that Pico's `VBAT` value (Pi log or the Pack pill with the other board's
 reading unplugged), and set `VBAT_CAL = meter / reported` in that Pico's
 `pico_main.py`.
+
+---
+
+## ToF depth camera (Arducam B0410)
+
+Optional. Used only by `Code/Pi5/tof_terrain.py`. The robot boots and walks
+without it, and `tof_terrain.py --selftest` and `--coverage` run with no camera.
+
+> **Status (Dec 11, 2026): working on the Pi 4 bench unit.** After an
+> unplug and replug of the camera it streams 30 fps with high confidence and
+> depth that follows the scene (see *Bench test on a Pi 4*). Before that it
+> sat at confidence about 8 with random depth, and only a power cycle fixed it.
+> Nothing has been run on the robot's Pi 5 yet.
+
+**Hardware**
+
+- Arducam Time of Flight camera, SKU B0410: 240x180 depth (the SDK reports it
+  as `DeviceType.HQVGA`), 70 degree diagonal FOV, 2 m and 4 m range modes.
+- Connects to the camera (CSI) port. A Pi 5 needs the 15-to-22 pin FPC cable.
+- Needs its own 5 V supply from the header (5 V on pin 2 or 4, GND on pin 6).
+  The ribbon does not power it.
+- Mount: nose of the body, pitched down 45 degrees, lens 34 cm above the floor.
+  The numbers are `MOUNT_*` in `tof_terrain.py`. Measure them on the robot.
+
+### On the robot (Pi 5, `robodog`)
+
+`pi5_main.py` runs inside the ROS 2 Docker container (`/root/start_robodog.sh`,
+see `Code/Pi5/ros_development.txt`), so the setup is split in two.
+
+**1. On the Pi 5 host (outside the container), then reboot**
+
+```bash
+git clone https://github.com/ArduCAM/Arducam_tof_camera.git
+cd Arducam_tof_camera
+./Install_dependencies.sh      # answer y to the reboot question at the end
+```
+
+What the script does (read from the script itself):
+
+- Adds `dtoverlay=arducam-pivariety` to `/boot/firmware/config.txt`, and on a
+  Pi 5 also `dtoverlay=arducam-pivariety,cam0`.
+- Sets `camera_auto_detect=0`.
+- On Debian 13 (Trixie) adds Arducam's apt repository, then installs
+  `arducam-tof-sdk-dev` and friends.
+- Tries `pip install ArducamDepthCamera` into the host's system Python. That
+  is not the Python `pi5_main.py` uses, so it does not matter if it fails.
+
+Check after the reboot:
+
+```bash
+grep -E "camera_auto_detect|arducam" /boot/firmware/config.txt
+# camera_auto_detect=0
+# dtoverlay=arducam-pivariety
+# dtoverlay=arducam-pivariety,cam0
+```
+
+**2. Inside the ROS container: the Python package**
+
+`ArducamDepthCamera` has to be installed into the Python that runs
+`pi5_main.py`, i.e. inside the container. Arducam requires `numpy<2.0.0` for
+it (its PyPI metadata pins it).
+
+- First check the container's Python: `python3 --version`. numpy 1.26 (the
+  newest below 2.0) has prebuilt wheels up to Python 3.12. On 3.13 or newer
+  pip compiles it from source, 20 to 40 minutes on a Pi.
+- Install: `pip install "numpy<2.0.0" ArducamDepthCamera` (add
+  `--break-system-packages` if pip refuses because the Python is
+  system-managed). This replaces any numpy 2 in that Python, so re-run
+  `system_sim.py` and the tests afterwards.
+- `Code/Pi5/requirements.txt` leaves `ArducamDepthCamera` commented out on
+  purpose; its `numpy>=1.24` is compatible with the pin.
+
+**3. Not verified yet on the robot**
+
+- Whether the container can see the camera at all. It needs the host's
+  camera device nodes; the container's run flags are not in this repo. Test
+  from inside the container with `python3 Code/Pi5/tof_viewer.py` before
+  relying on it.
+- The container's Python version, and so whether numpy must be compiled.
+
+Then APEX's own check, from `Code/Pi5` inside the container:
+`python3 tof_terrain.py --live`.
+
+### Bench test on a Pi 4 (not the robot)
+
+Used to bring the camera up away from the robot. Host `pi4`, Raspberry Pi OS
+13 (Trixie), Python 3.13, camera 5 V from the Pi 4's header.
+
+1. `Install_dependencies.sh` as above. On a Pi 4 it adds only
+   `dtoverlay=arducam-pivariety` (no `cam0` line).
+2. A venv with Arducam's numpy pin, built under `nohup` so a dropped SSH
+   session does not kill the 20 to 40 minute numpy compile:
+
+   ```bash
+   python3 -m venv ~/tofenv1
+   nohup ~/tofenv1/bin/pip install "numpy<2.0.0" ArducamDepthCamera \
+       "opencv-python-headless==4.11.0.86" > ~/tofenv1_install.log 2>&1 &
+   tail -3 ~/tofenv1_install.log      # wait for "Successfully installed"
+   ```
+
+   `opencv-python-headless` is pinned because its newest release needs numpy 2.
+3. View it in a browser (no display needed):
+
+   ```bash
+   ~/tofenv1/bin/python tof_viewer.py      # open http://pi4.local:8000
+   ```
+
+### Reading `tof_viewer.py`
+
+It is built from Arducam's own `example/python/preview_depth.py` and prints one
+line per second. Point the camera at the floor 0.5 to 1.5 m away and hold it
+still. Healthy: `valid` well above 50 %, `confidence median` well above 30,
+`center` matching a tape measure. A lens lying on a surface reads as nothing:
+it is closer than the minimum range.
+
+**Facts confirmed with this camera (Pi 4 bench, Dec 11, 2026)**
+
+- `RANGE` is in millimeters: `2000` or `4000`. Other values (`2`, `4`) are
+  rejected and it stays at 4000.
+- `vcgencmd get_throttled` read `throttled=0x0` with the camera running.
+- Working output looks like `valid 100.0% | ... | confidence median 1500` to
+  `7000`. Confidence in the thousands is normal; the 30 mask is a floor.
+- `numpy<2.0.0` (1.26.4) with `opencv-python-headless` 4.11.0.86 works.
+  Whether numpy 2 also works was not isolated: the power cycle came after the
+  switch.
+- For terrain, use the 2000 mm range: everything the feet need is within
+  about 1.5 m, and `--range 2000` gives the viewer twice the color detail.
+
+| Symptom | Likely cause |
+|---|---|
+| `No module named 'ArducamDepthCamera'` | not installed in the Python you are running (on the robot: inside the container) |
+| `ToF camera open failed` | ribbon not seated, overlay line missing, or (robot) the container cannot see the camera |
+| Streams fine but confidence about 8 everywhere and depth random | camera stuck in a bad power-up state: shut the Pi down, unplug and replug the camera (ribbon and 5 V), boot again. This fixed it on the Pi 4 bench. Otherwise check the 5 V lead and film on either window |
+| Blank image with the lens on a surface | closer than the minimum range; hold it 0.5 m or more away |
+| Floor reads tilted or offset | `MOUNT_PITCH_DOWN_DEG` or `MOUNT_Z_CM` does not match the real mount |
 
 ---
 

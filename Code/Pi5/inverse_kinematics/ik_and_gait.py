@@ -238,8 +238,8 @@ def _step_shift_profile(swing_steps, offsets, num_steps, magnitude, smooth_width
     Where the body should sit, per global tick, so it does not tip mid-crawl.
 
     With the feet directly under the hips, lifting one leg leaves a support
-    triangle whose hypotenuse runs corner to corner THROUGH the body centre --
-    the centre is on the edge by construction and the static margin is ~4 mm.
+    triangle whose hypotenuse runs corner to corner THROUGH the body center --
+    the center is on the edge by construction and the static margin is ~4 mm.
     Leaning toward the diagonally opposite corner before each lift buys real
     margin: 2 cm of shift takes the worst case to +2.4 cm.
 
@@ -310,7 +310,7 @@ def body_twist_xy_path(hip_xy, sign_x, sign_y, num_steps=20, swing_fraction=0.25
     This is the turning mechanism. ``GaitPath.direction_angle`` rotated every
     leg's stride by the *same* angle, which strafes the body diagonally without
     ever yawing it (verified in simulation). Here each planted foot instead
-    arcs about the BODY CENTRE: its neutral position (the hip, ``hip_xy`` in the
+    arcs about the BODY CENTER: its neutral position (the hip, ``hip_xy`` in the
     body frame) is rotated by ``+/- yaw_rad/2`` across the stroke and shifted
     ``+/- fwd_cm/2`` forward, so the four feet phased together drive the body
     through both a translation and a rotation. Feet on the outside of the turn
@@ -345,7 +345,7 @@ def body_twist_xy_path(hip_xy, sign_x, sign_y, num_steps=20, swing_fraction=0.25
 
         # Foot position in the BODY frame: neutral hip position rotated by the
         # body's share of the yaw and offset by its share of the forward step,
-        # both centred on neutral (+/- half each way).
+        # both centered on neutral (+/- half each way).
         ang = yaw_rad * (frac - 0.5)
         fwd = fwd_cm * (frac - 0.5)
         bx = hx * math.cos(ang) - hy * math.sin(ang)

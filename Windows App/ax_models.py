@@ -234,10 +234,10 @@ def throttle_text(pi):
     return "none", "fg"
 
 
-def distance_text(metres):
-    if metres is None:
+def distance_text(meters):
+    if meters is None:
         return "--"
-    return "{:.1f} m".format(metres) if metres < 1000 else "{:.2f} km".format(metres / 1000.0)
+    return "{:.1f} m".format(meters) if meters < 1000 else "{:.2f} km".format(meters / 1000.0)
 
 
 def clock_text(unix):

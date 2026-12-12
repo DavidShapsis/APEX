@@ -265,10 +265,10 @@ class TileMap(tk.Canvas):
                     pts += [x + px * math.cos(a) - py * math.sin(a), y + px * math.sin(a) + py * math.cos(a)]
                 self.create_polygon(*pts, fill="#ffffff", outline=p["accent"], width=2)
         self._text_box(w - 4, h - 4, LAYERS[self.layer][2], "se")
-        metres = 40075016.686 * math.cos(math.radians(self.center[0])) / (TILE * 2 ** self.zoom)
+        meters = 40075016.686 * math.cos(math.radians(self.center[0])) / (TILE * 2 ** self.zoom)
         span = next((v for v in (1, 2, 5, 10, 20, 50, 100, 200, 500, 1000, 2000, 5000, 10000, 50000, 200000)
-                     if v / metres >= 60), 500000)
-        px = span / metres
+                     if v / meters >= 60), 500000)
+        px = span / meters
         self.create_rectangle(6, 6, 18 + px, 28, fill="#000000", outline="")
         self.create_line(12, 22, 12 + px, 22, fill="#ffffff", width=2)
         self.create_text(12, 13, anchor="w", fill="#ffffff", font=(ui_font(), 8),

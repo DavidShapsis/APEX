@@ -37,7 +37,7 @@ class TestGeometry(unittest.TestCase):
         self.assertAlmostEqual(k.fx, 150.0 / math.tan(math.radians(35)), places=3)
         self.assertEqual((k.cx, k.cy), (120.0, 90.0))
 
-    def test_centre_pixel_lands_where_trig_says(self):
+    def test_center_pixel_lands_where_trig_says(self):
         # Independent of the synthetic camera: 45 deg down from 40 cm up, the
         # optical axis meets the ground 40 cm ahead at a Z-depth of 40*sqrt(2).
         mount = T.MountPose(0.0, 47.5, 40.0, 45.0)
@@ -53,7 +53,7 @@ class TestGeometry(unittest.TestCase):
         mount = T.MountPose(0.0, 47.5, 40.0, 90.0)
         proj = T.DepthProjector(T.CameraIntrinsics.from_fov(), mount, pixel_step=2)
         depth = np.full((180, 240), np.nan, dtype=np.float32)
-        depth[20, 120] = 40.0       # top centre
+        depth[20, 120] = 40.0       # top center
         depth[90, 230] = 40.0       # middle right
         pts = proj.project(depth)
         top = pts[np.argmax(pts[:, 1])]

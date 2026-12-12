@@ -17,7 +17,7 @@ point with no route to the internet, and a CDN `<link>` would silently fail
 there. Keep it vendored — do not swap it back for a CDN URL.
 
 `dashboard_page.py` layers the APEX red/black theme on top of this in its inline
-`<style>`, and that theme defines every colour, card, button and button row
+`<style>`, and that theme defines every color, card, button and button row
 itself. If this file is ever missing the dashboard still lays out and works; it
 just loses Bootstrap's reset, typography and spacing utilities.
 

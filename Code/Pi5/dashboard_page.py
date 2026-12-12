@@ -21,12 +21,12 @@ app as Flask(__name__) from this directory. Nothing on this page reaches the
 internet, so it renders identically with the Pi acting as its own access point
 in the field.
 
-The theme is also deliberately self-sufficient -- colours, cards, buttons and
+The theme is also deliberately self-sufficient -- colors, cards, buttons and
 the button rows are all defined here with plain flexbox -- so even if
 static/bootstrap.min.css goes missing the page still lays out and reads
 correctly, it just loses Bootstrap's polish.
 
-Colour semantics: red = engaged / live, dark grey = idle, amber = degraded.
+Color semantics: red = engaged / live, dark grey = idle, amber = degraded.
 """
 
 # Tokens, not f-string / .format() / Template: the page is full of literal { }
@@ -72,7 +72,7 @@ _PAGE = """
             font-weight: 900;
             line-height: 1;
             letter-spacing: .32em;
-            text-indent: .32em;   /* cancels the trailing letter-space, keeps it centred */
+            text-indent: .32em;   /* cancels the trailing letter-space, keeps it centered */
             color: #fff;
             text-shadow: 0 0 18px rgba(224,16,32,.60), 0 0 52px rgba(224,16,32,.28);
         }
@@ -904,7 +904,7 @@ _PAGE = """
                 &mdash; a moderate arc that keeps about half the forward speed. Use the
                 slider for anything else: a small angle keeps most of the forward speed,
                 and the ±90° ends are a spin in place. The robot yaws by swinging each
-                foot on an arc about its centre, so it only responds once it is walking
+                foot on an arc about its center, so it only responds once it is walking
                 (Home all four legs, then STAND, then GO). NAV MODE hands steering to
                 autonomous GPS waypoint following.</div>
 
@@ -1161,7 +1161,7 @@ def render(nav_text="NAV MODE: OFF", nav_btn_color="#ff0000", extra_body="",
 
     nav_text     -- label for the NAV MODE button, "NAV MODE: ON"/"OFF".
     nav_btn_color-- kept for backwards compatibility with existing callers and
-                    ignored: the button's colour now comes from the theme's
+                    ignored: the button's color now comes from the theme's
                     on/off classes so it matches the rest of the page. If it is
                     the only thing a caller has, nav_on is derived from
                     nav_text instead.

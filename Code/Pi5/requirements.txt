@@ -45,8 +45,10 @@ luma.oled>=3.12          # pulls in luma.core + pillow
 # matplotlib>=3.6
 
 # --- ToF terrain check (optional) ---------------------------------------
-# Arducam ToF camera (B0410) for tof_terrain.py. Install with Arducam's
-# Install_dependencies.sh (github.com/ArduCAM/Arducam_tof_camera): it adds the
-# Pi 5 dtoverlay, the apt SDK and this package. Arducam pins numpy<2.0 for it.
+# Arducam ToF camera (B0410) for tof_terrain.py. Full steps: HARDWARE.md,
+# "ToF depth camera". Run Arducam's Install_dependencies.sh on the Pi HOST
+# (overlay, camera_auto_detect=0, apt SDK), then install this package into the
+# Python that runs pi5_main.py (inside the ROS container) together with
+# numpy<2.0.0, which Arducam pins for it.
 # Without it, tof_terrain still runs its --selftest and --coverage.
 # ArducamDepthCamera

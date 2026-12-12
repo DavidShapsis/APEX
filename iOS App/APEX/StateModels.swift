@@ -85,7 +85,7 @@ struct ApexState: Decodable, Equatable {
         var waypoint_index: Int?
         var waypoint_total: Int?
         var route_complete: Bool?
-        /// Metres to the waypoint being driven to. Newer Pi only.
+        /// Meters to the waypoint being driven to. Newer Pi only.
         var distance_to_waypoint_m: Double?
     }
     struct Avoidance: Decodable, Equatable {
