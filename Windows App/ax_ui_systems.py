@@ -1,8 +1,11 @@
 """The Systems view: sensor readout, diagnostics, obstacle avoidance, terrain
 check, subsystems, motor currents and leg deactivation."""
 
+import io
 import tkinter as tk
 from tkinter import ttk
+
+from PIL import Image, ImageTk
 
 import ax_models
 from ax_config import (JOINT_NAMES, LEG_NAMES, SUBSYSTEMS, PACK_LOW_V, PACK_CUTOFF_V, WARN_MA, HIGH_MA)
@@ -33,6 +36,50 @@ CURRENT_INFO = ("Live current per motor from each BTS7960's current-sense output
                 "ADC reads as dead.")
 DEBUG_INFO = ("Testing only. A deactivated leg is still fully computed every gait step, it just receives no "
               "wire signal, so it holds its last position while the other three keep walking.")
+DEPTH_NOTE = ("Red = near, then orange, green, blue, violet = 2 m. Black = no return. 5 frames/s, streamed "
+              "only while this is on and the Systems view is open.")
+
+
+class DepthCanvas(tk.Canvas):
+    """The live depth view (/tof_feed), drawn pixel-sharp at 4:3."""
+
+    def __init__(self, app, master):
+        super().__init__(master, highlightthickness=1, bd=0, bg="#000000", height=240, width=320)
+        self.app = app
+        app.paint(self, highlightbackground="line", highlightcolor="line")
+        self._key = None
+        self._photo = None
+        self.bind("<Configure>", self._keep_aspect, add="+")
+
+    def _keep_aspect(self, event):
+        h = max(120, int(event.width * 3 / 4))
+        if abs(int(self.cget("height")) - h) > 2:
+            self.configure(height=h)
+
+    def draw(self):
+        stream = self.app.tof_stream
+        w, h = self.winfo_width(), self.winfo_height()
+        if w < 20 or h < 20:
+            return
+        key = (stream.seq, stream.state, w, h)
+        if key == self._key:
+            return
+        self._key = key
+        self.delete("all")
+        jpeg = stream.frame
+        if jpeg is not None:
+            try:
+                img = Image.open(io.BytesIO(jpeg)).convert("RGB")
+                scale = min(w / img.width, h / img.height)
+                size = (max(1, int(img.width * scale)), max(1, int(img.height * scale)))
+                self._photo = ImageTk.PhotoImage(img.resize(size, Image.NEAREST), master=self)
+                self.create_image(w // 2, h // 2, image=self._photo)
+            except (OSError, ValueError):
+                pass
+        if stream.state != "streaming":
+            text = {"connecting": "Connecting to depth camera", "failed": "No depth view. Retrying",
+                    "idle": "Waiting for the robot"}[stream.state]
+            self.create_text(w // 2, h // 2, text=text, fill="#8b8b95", font=self.app.fonts["bold"])
 
 
 class SystemsMixin:
@@ -97,6 +144,14 @@ class SystemsMixin:
                                             "/toggle_avoid", "avoidance toggle")
         self.terrain_card = self._toggle_card(card("Terrain Check (ToF)", TERRAIN_INFO, chip=True, column=1),
                                               "/toggle_terrain", "terrain toggle")
+        # Depth view: off by default; the canvas is only packed while it is on.
+        self.tof_view_on = False
+        tc = self.terrain_card
+        self.tof_btn = ttk.Button(tc.body, text="Depth view: off", style="Tall.Off.TButton",
+                                  command=self.toggle_tof_view)
+        self.tof_btn.pack(fill="x", pady=(8, 0))
+        self.tof_canvas = DepthCanvas(self, tc.body)
+        self.tof_note = wrapping(label(self, tc.body, DEPTH_NOTE, fg="muted", font="small"))
 
         # ---- subsystems
         c = card("Subsystems", "Health bits reported by pi5_main.py. A subsystem can also drop out mid-run, "
@@ -165,6 +220,18 @@ class SystemsMixin:
         card.text.pack(fill="x", pady=(6, 0))
         return card
 
+    def toggle_tof_view(self, on=None):
+        self.tof_view_on = (not self.tof_view_on) if on is None else on
+        if self.tof_view_on:
+            self.tof_canvas.pack(fill="x", pady=(8, 0))
+            self.tof_note.pack(fill="x", pady=(4, 0))
+        else:
+            self.tof_canvas.pack_forget()
+            self.tof_note.pack_forget()
+            self.tof_stream.set(None)
+        put(self.tof_btn, text="Depth view: " + ("on" if self.tof_view_on else "off"),
+            style="Tall.On.TButton" if self.tof_view_on else "Tall.Off.TButton")
+
     def toggle_leg(self, leg):
         off = self.status["deactivated"][leg] == 1
         self.command("/reactivate_leg" if off else "/deactivate_leg", {"leg": leg},
@@ -226,6 +293,11 @@ class SystemsMixin:
             text, color = "Off. Stride is unmodified.", "muted"
         put(c.text, text=text)
         self.paint(c.text, fg=color)
+
+        tof = s.get("tof_view_available") == 1     # None on a Pi without /tof_feed
+        if self.tof_view_on and not tof:
+            self.toggle_tof_view(False)
+        enable(self.tof_btn, live and tof)
 
     def _refresh_health(self, s, live):
         down = len(ax_models.offline_subsystems(s))

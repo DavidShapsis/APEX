@@ -22,6 +22,8 @@ final class RobotStore {
     private(set) var stateMissing = false
 
     let feed: MJPEGStream
+    /// Live depth view. Like `feed`, it only downloads while a view shows it.
+    let tofFeed: MJPEGStream
     let capture: CaptureController
 
     /// Last steering angle sent. The robot does not report it back in /status,
@@ -56,6 +58,7 @@ final class RobotStore {
     init() {
         let stream = MJPEGStream()
         feed = stream
+        tofFeed = MJPEGStream()
         capture = CaptureController(feed: stream)
         let saved = UserDefaults.standard.string(forKey: Self.hostKey) ?? Self.defaultHost
         host = saved
@@ -94,6 +97,7 @@ final class RobotStore {
         let h = hostCandidates.indices.contains(index) ? hostCandidates[index] : host
         client = ApexClient.makeBaseURL(from: h).map { ApexClient(baseURL: $0) }
         feed.setURL(client?.videoURL)
+        tofFeed.setURL(client?.tofURL)
     }
 
     // MARK: Lifecycle
@@ -127,6 +131,7 @@ final class RobotStore {
 
     func setActive(_ active: Bool) {
         feed.setSuspended(!active)
+        tofFeed.setSuspended(!active)
         if active { startPolling() } else { stopPolling() }
     }
 

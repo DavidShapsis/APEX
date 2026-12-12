@@ -1995,6 +1995,8 @@ def main():
         try:
             terrain = TerrainGuard(ToFCamera())
             terrain.start()
+            # Live depth view for the dashboard and the apps (/tof_feed).
+            streamer.set_tof_source(terrain.latest_depth)
             disp.ok("ToF")
         except Exception as e:
             print(f"[TOF] failed to start the terrain check: {e}")

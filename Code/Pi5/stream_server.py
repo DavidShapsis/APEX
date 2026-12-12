@@ -8,6 +8,7 @@ from rclpy.node import Node
 from std_msgs.msg import Int32, Int32MultiArray, Float64MultiArray, Bool
 
 import dashboard_page
+import tof_preview
 
 LEG_NAMES = ['FL', 'FR', 'RR', 'RL']
 
@@ -82,6 +83,12 @@ class RobodogStreamer(Node):
         self.avoid_mode = False  # Track state of vision obstacle avoidance
         self.terrain_mode = False  # Track state of the ToF terrain check
 
+        # Live depth view (/tof_feed). pi5_main hands over the ToF camera's
+        # newest-frame getter once the camera is up; None = no depth camera.
+        self.tof_source = None
+        self.tof_viewers = 0
+        self.tof_lock = threading.Lock()
+
         # The route lives on the controller (Navigator). This is the browser's
         # working copy: what the operator has typed but not necessarily sent.
         # Seeded from the controller's echo in the status message so a page
@@ -113,6 +120,7 @@ class RobodogStreamer(Node):
         }
 
         self.app.add_url_rule('/video_feed', 'video_feed', self.video_feed)
+        self.app.add_url_rule('/tof_feed', 'tof_feed', self.tof_feed)
         self.app.add_url_rule('/', 'index', self.index)
         self.app.add_url_rule('/set_direction', 'set_direction', self.set_direction, methods=['POST'])
         self.app.add_url_rule('/toggle_nav', 'toggle_nav', self.toggle_nav, methods=['POST'])
@@ -427,7 +435,9 @@ class RobodogStreamer(Node):
         with self.lock:
             t = self.frame_time
         age = round(time.monotonic() - t, 2) if t else None
-        return jsonify(dict(self.homing_status, frame_age=age))
+        return jsonify(dict(self.homing_status, frame_age=age,
+                            tof_view_available=int(self.tof_source is not None),
+                            tof_viewers=self.tof_viewers))
 
     # Names for the numeric codes in the status message. HEALTH_NAMES must match
     # HEALTH_BITS in pi5_main.py; AVOID_STATE_NAMES must match AvoidState.CODES
@@ -589,6 +599,15 @@ class RobodogStreamer(Node):
                 # Foothold at the full stride, per leg (FL, FR, RR, RL).
                 'footholds': {LEG_NAMES[i]: _name(self.FOOTHOLD_NAMES, c)
                               for i, c in enumerate(s.get('terrain_legs') or [0] * 4)},
+                # Live depth view, streamed only while a client has it open.
+                'depth_view': {
+                    'available': self.tof_source is not None,
+                    'path': '/tof_feed',
+                    'max_fps': tof_preview.PREVIEW_HZ,
+                    'range_cm': tof_preview.PREVIEW_MAX_CM,
+                    'viewers': self.tof_viewers,
+                    'max_viewers': tof_preview.MAX_VIEWERS,
+                },
             },
             'pi': dict({'cpu_temp_c': s.get('cpu_temp_c'),
                         'throttle_flags': s.get('throttle_flags')},
@@ -661,6 +680,34 @@ class RobodogStreamer(Node):
 
     def video_feed(self):
         return Response(self.generate(), mimetype='multipart/x-mixed-replace; boundary=frame')
+
+    # ---- live depth view ---------------------------------------------------
+
+    def set_tof_source(self, source):
+        """source(): (depth_cm, frame_time) of the ToF camera's newest frame,
+        or (None, None). Called by pi5_main once the camera is running."""
+        self.tof_source = source
+
+    def _release_tof_viewer(self):
+        with self.tof_lock:
+            self.tof_viewers = max(0, self.tof_viewers - 1)
+
+    def tof_feed(self):
+        """GET /tof_feed -- the depth view (see tof_preview.py). Nothing is
+        encoded or sent unless a client has this open."""
+        if self.tof_source is None:
+            return Response("ToF camera not running on the Pi.\n", status=503,
+                            mimetype='text/plain')
+        with self.tof_lock:
+            if self.tof_viewers >= tof_preview.MAX_VIEWERS:
+                return Response(f"Depth view already open on {tof_preview.MAX_VIEWERS} "
+                                "devices. Close one first.\n", status=429,
+                                mimetype='text/plain')
+            self.tof_viewers += 1
+        parts = tof_preview.ViewerStream(
+            tof_preview.mjpeg_parts(lambda: self.tof_source()), self._release_tof_viewer)
+        return Response(parts, mimetype='multipart/x-mixed-replace; boundary=frame',
+                        headers={'Cache-Control': 'no-store'})
 
     # Also served on plain HTTP port 80, so the dashboard opens at
     # http://apex.local with no ":5000" to remember (apex.local is announced on

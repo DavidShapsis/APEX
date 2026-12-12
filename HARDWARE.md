@@ -377,6 +377,22 @@ it is closer than the minimum range.
 - For terrain, use the 2000 mm range: everything the feet need is within
   about 1.5 m, and `--range 2000` gives the viewer twice the color detail.
 
+**Live depth view in the dashboard and the apps**
+
+Once the robot runs `pi5_main.py` with the camera up, the web dashboard, the
+Windows app and the iOS app each have a **Depth view** toggle in the *Terrain
+Check (ToF)* section. It shows the same depth picture as `tof_viewer.py`
+(red = near, violet = 2 m, black = no return), served by `stream_server.py`
+at `/tof_feed` (`Code/Pi5/tof_preview.py`). It is kept light on the Wi-Fi:
+
+- Off by default; nothing is encoded or sent unless a client has it open, and
+  each app stops it when the view closes, the app goes to the background or
+  the window is minimized.
+- The sensor's own 240x180, 5 frames/s, JPEG quality 70: about 3 to 14 KB a
+  frame, so roughly 15 to 70 KB/s per viewer (measured on test frames).
+- At most 2 viewers at once (a third gets "already open on 2 devices").
+- Independent of the Terrain toggle: the view works with the check off.
+
 | Symptom | Likely cause |
 |---|---|
 | `No module named 'ArducamDepthCamera'` | not installed in the Python you are running (on the robot: inside the container) |

@@ -821,6 +821,7 @@ class TerrainGuard:
         self._running = False
         self._thread = None
 
+        self._latest_frame = None       # newest DepthFrame, for the live depth view
         self._out_scale = 1.0
         self._last_drop_t = -math.inf
         self._checks = None             # {stride: {leg: FootholdResult}}
@@ -870,6 +871,8 @@ class TerrainGuard:
                 # down to every 3rd frame (10 Hz); the clamp stops a burst
                 # after a gap in frames.
                 frame = self.camera.read()
+                if frame is not None:
+                    self._latest_frame = frame      # one reference; nothing copied
                 if frame is not None and frame.t >= next_due:
                     self.process_frame(frame)
                     next_due = max(next_due, frame.t - period / 2.0) + period
@@ -879,6 +882,12 @@ class TerrainGuard:
                 if fails in (1, 10, 100):
                     self.log(f"frame failed ({fails}x): {e}")
                 time.sleep(0.05)
+
+    def latest_depth(self):
+        """(depth_cm, frame_time) of the newest camera frame, or (None, None).
+        For the live depth view (tof_preview.py); never touches the map."""
+        f = self._latest_frame
+        return (None, None) if f is None else (f.depth_cm, f.t)
 
     # -- inputs from the controller -------------------------------------------
 

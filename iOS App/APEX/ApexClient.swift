@@ -54,6 +54,8 @@ struct ApexClient: Sendable {
     }
 
     var videoURL: URL { url("/video_feed") }
+    /// Live depth view (tof_preview.py on the Pi): 240 x 180, 5 frames/s.
+    var tofURL: URL { url("/tof_feed") }
 
     // MARK: GET
 

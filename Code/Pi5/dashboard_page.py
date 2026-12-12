@@ -149,6 +149,9 @@ _PAGE = """
         }
         .feed-frame { position: relative; }
         .feed-frame img { width: 100%; display: block; }
+        .tof-view { margin-top: .6rem; }
+        .tof-view img { image-rendering: pixelated; aspect-ratio: 4 / 3; }
+        .tof-note { color: #6f6f79; font-size: .8rem; margin: .4rem 0 0; }
         .feed-stale {
             display: none; position: absolute; top: .5rem; left: .5rem;
             background: #b00020; color: #fff; font-size: .8rem; line-height: 1.4;
@@ -397,6 +400,32 @@ _PAGE = """
         function toggleSection(id) {
             document.getElementById(id).classList.toggle('open');
         }
+        // Live depth view (/tof_feed). Off by default, and the stream only runs
+        // while it is switched on AND this tab is visible: removing the <img>
+        // source closes the connection, so nothing is sent otherwise.
+        let tofViewOn = false;
+        function setTofStream() {
+            const img = document.getElementById('tofViewImg');
+            const want = tofViewOn && !document.hidden;
+            if (want && !img.getAttribute('src')) img.src = '/tof_feed?t=' + Date.now();
+            if (!want && img.getAttribute('src')) img.removeAttribute('src');
+        }
+        function toggleTofView() {
+            tofViewOn = !tofViewOn;
+            const btn = document.getElementById('tofViewBtn');
+            btn.innerText = tofViewOn ? 'DEPTH VIEW: ON' : 'DEPTH VIEW: OFF';
+            btn.classList.toggle('on', tofViewOn);
+            btn.classList.toggle('off', !tofViewOn);
+            document.getElementById('tofViewWrap').style.display = tofViewOn ? 'block' : 'none';
+            document.getElementById('tofViewNote').style.display = tofViewOn ? 'block' : 'none';
+            setTofStream();
+        }
+        document.addEventListener('visibilitychange', setTofStream);
+        function reconnectTofView() {
+            const img = document.getElementById('tofViewImg');
+            img.removeAttribute('src');
+            setTofStream();
+        }
         function homeLeg(id) {
             fetch('/home_leg', {"method": 'POST', "headers": {'Content-Type': 'application/x-www-form-urlencoded'}, "body": 'leg=' + id});
         }
@@ -619,7 +648,10 @@ _PAGE = """
         }
         function refreshStatus() {
             fetch('/status').then(r => r.json()).then(s => {
-                if (statusDown) { statusDown = false; reconnectFeed(); }
+                if (statusDown) { statusDown = false; reconnectFeed(); reconnectTofView(); }
+                const tofBtn = document.getElementById('tofViewBtn');
+                tofBtn.disabled = s.tof_view_available !== 1;
+                if (s.tof_view_available !== 1 && tofViewOn) toggleTofView();
                 const stale = s.frame_age === null || s.frame_age === undefined || s.frame_age > 2;
                 if (feedStale && !stale) reconnectFeed();
                 feedStale = stale;
@@ -1038,6 +1070,12 @@ _PAGE = """
                             style="align-self:flex-start;margin-bottom:.5rem;">i</button>
                     <button id="terrainBtn" class="apex-btn wide off" onclick="toggleTerrain()" disabled>TERRAIN: OFF</button>
                     <p id="terrainState">&mdash;</p>
+                    <button id="tofViewBtn" class="apex-btn wide off" onclick="toggleTofView()" disabled>DEPTH VIEW: OFF</button>
+                    <div id="tofViewWrap" class="feed-frame tof-view" style="display:none;">
+                        <img id="tofViewImg" alt="ToF depth view">
+                    </div>
+                    <p id="tofViewNote" class="tof-note" style="display:none;">Red = near, then orange,
+                        green, blue, violet = 2 m. Black = no return. 5 frames/s, only while open.</p>
                 </div>
             </div>
         </div>

@@ -108,6 +108,8 @@ class App(LayoutMixin, DriveMixin, NavigateMixin, SystemsMixin, SettingsMixin, t
 
         self.stream = ax_net.MjpegStream()
         self.stream.on_frame = self._on_video_frame
+        # Live depth view (/tof_feed): runs only while switched on in Systems.
+        self.tof_stream = ax_net.MjpegStream()
         self.init_drive()
         self.init_navigate()
         self.build_window()
@@ -275,6 +277,7 @@ class App(LayoutMixin, DriveMixin, NavigateMixin, SystemsMixin, SettingsMixin, t
                 if self.recorder is not None:
                     self.stop_recording()
                 self.stream.set(None)
+                self.tof_stream.set(None)
             else:
                 self._ui_alive = time.monotonic()
                 self.poller.poke()
@@ -504,6 +507,7 @@ class App(LayoutMixin, DriveMixin, NavigateMixin, SystemsMixin, SettingsMixin, t
         self._save_settings()
         self.poller.stop()
         self.stream.set(None)
+        self.tof_stream.set(None)
         self._end_log()
         recorder, self.recorder = self.recorder, None
         if recorder is not None:

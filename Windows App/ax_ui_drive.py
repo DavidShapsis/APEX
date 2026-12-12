@@ -220,6 +220,12 @@ class DriveMixin:
         self.stream.set(self.client_url() + "/video_feed" if wanted else None)
         if self.recorder is not None and not wanted:
             self.stop_recording()
+        # Depth view: only while switched on and the Systems view is showing.
+        tof_wanted = (not self._minimised and self.connected and self.view == "Systems"
+                      and getattr(self, "tof_view_on", False))
+        self.tof_stream.set(self.client_url() + "/tof_feed" if tof_wanted else None)
+        if tof_wanted:
+            self.tof_canvas.draw()
         if not self._minimised:
             if self.full_win is not None:
                 self.full_feed.draw()

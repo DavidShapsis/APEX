@@ -328,6 +328,8 @@ struct AvoidanceCard: View {
 @MainActor
 struct TerrainCard: View {
     @Environment(RobotStore.self) private var store
+    /// Depth view toggle. Off by default; the stream runs only while it is shown.
+    @State private var showDepth = false
 
     var body: some View {
         let s = store.status
@@ -370,7 +372,54 @@ struct TerrainCard: View {
             .padding(10)
             .background(Color.apexWell, in: RoundedRectangle(cornerRadius: 8))
             .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Color(white: 0.13), lineWidth: 1))
+
+            Button {
+                showDepth.toggle()
+            } label: {
+                Text(showDepth ? "Depth view: on" : "Depth view: off")
+            }
+            .apexButton(showDepth ? .on : .off, tall: true)
+            .disabled(!store.isConnected || !s.tofViewIsAvailable)
+
+            if showDepth && s.tofViewIsAvailable {
+                DepthView()
+                Text("Red = near, then orange, green, blue, violet = 2 m. Black = no return. 5 frames/s, streamed only while shown.")
+                    .font(.system(size: 11))
+                    .foregroundStyle(Color.apexMuted)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
         }
+    }
+}
+
+/// The live depth view (/tof_feed), pixel-sharp at the sensor's 4:3. Registers
+/// as a consumer of store.tofFeed, so it only downloads while on screen.
+@MainActor
+struct DepthView: View {
+    @Environment(RobotStore.self) private var store
+
+    var body: some View {
+        let feed = store.tofFeed
+        ZStack {
+            Color.black
+            if let img = feed.image {
+                Image(uiImage: img)
+                    .resizable()
+                    .interpolation(.none)
+                    .scaledToFit()
+            }
+            if feed.state != .streaming {
+                Text(feed.state == .failed ? "No depth view. Retrying" : "Connecting to depth camera")
+                    .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(Color.apexMuted)
+            }
+        }
+        .aspectRatio(4.0 / 3.0, contentMode: .fit)
+        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Color.apexLine, lineWidth: 1))
+        .onAppear { store.tofFeed.acquire() }
+        .onDisappear { store.tofFeed.release() }
     }
 }
 

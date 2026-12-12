@@ -67,6 +67,8 @@ struct ApexStatus: Decodable, Equatable {
     var terrainStride: Int = 100
     var terrainSide: Int = 0
     var terrainLegs: [Int] = [0, 0, 0, 0]
+    /// 1 when the Pi serves the live depth view at /tof_feed (0 on older Pis).
+    var tofViewAvailable: Int = 0
 
     init() {}
 
@@ -88,6 +90,7 @@ struct ApexStatus: Decodable, Equatable {
         case terrainStride = "terrain_stride"
         case terrainSide = "terrain_side"
         case terrainLegs = "terrain_legs"
+        case tofViewAvailable = "tof_view_available"
     }
 
     init(from decoder: Decoder) throws {
@@ -116,6 +119,7 @@ struct ApexStatus: Decodable, Equatable {
         terrainStride = try c.decodeIfPresent(Int.self, forKey: .terrainStride) ?? d.terrainStride
         terrainSide = try c.decodeIfPresent(Int.self, forKey: .terrainSide) ?? d.terrainSide
         terrainLegs = try c.decodeIfPresent([Int].self, forKey: .terrainLegs) ?? d.terrainLegs
+        tofViewAvailable = try c.decodeIfPresent(Int.self, forKey: .tofViewAvailable) ?? d.tofViewAvailable
 
         // Pad short arrays so index lookups in the UI never trap.
         while homed.count < 4 { homed.append(0) }
@@ -143,6 +147,7 @@ struct ApexStatus: Decodable, Equatable {
     var avoidIsOn: Bool { avoidEnabled == 1 }
     var terrainIsAvailable: Bool { terrainAvailable == 1 }
     var terrainIsOn: Bool { terrainEnabled == 1 }
+    var tofViewIsAvailable: Bool { tofViewAvailable == 1 }
 
     /// "FL safe · FR drop · ..." for the terrain readout.
     var terrainFootholdText: String {
