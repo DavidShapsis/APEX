@@ -108,6 +108,12 @@ MOUNT_Y_CM = 47.5
 MOUNT_Z_CM = 34.0
 MOUNT_PITCH_DOWN_DEG = 45.0
 # True if the camera is mounted upside down (rotates the image 180 deg).
+# CHECK THIS WHENEVER THE CAMERA IS REMOUNTED OR TURNED OVER. If it is wrong the
+# floor reads as a wall, every step looks like a drop, and the terrain check
+# will slow or block the robot for no reason. After changing it, confirm the
+# depth view is upright (floor near the robot at the BOTTOM of the picture, far
+# floor at the top), then re-run --calibrate with the robot level on a flat
+# floor. See "Camera orientation" in HARDWARE.md.
 MOUNT_FLIPPED = False
 
 # --- Robot (must match pi5_main.py) -----------------------------------------
@@ -822,6 +828,7 @@ class TerrainGuard:
         self._thread = None
 
         self._latest_frame = None       # newest DepthFrame, for the live depth view
+        self._latest_frame_mono = -math.inf   # time.monotonic() it arrived, for frame_age()
         self._out_scale = 1.0
         self._last_drop_t = -math.inf
         self._checks = None             # {stride: {leg: FootholdResult}}
@@ -873,6 +880,7 @@ class TerrainGuard:
                 frame = self.camera.read()
                 if frame is not None:
                     self._latest_frame = frame      # one reference; nothing copied
+                    self._latest_frame_mono = time.monotonic()
                 if frame is not None and frame.t >= next_due:
                     self.process_frame(frame)
                     next_due = max(next_due, frame.t - period / 2.0) + period
@@ -882,6 +890,11 @@ class TerrainGuard:
                 if fails in (1, 10, 100):
                     self.log(f"frame failed ({fails}x): {e}")
                 time.sleep(0.05)
+
+    def frame_age(self):
+        """Seconds since the camera last delivered a frame (inf if never). Health
+        signal for the 'tof' subsystem; independent of the processing rate."""
+        return time.monotonic() - self._latest_frame_mono
 
     def latest_depth(self):
         """(depth_cm, frame_time) of the newest camera frame, or (None, None).

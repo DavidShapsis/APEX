@@ -737,11 +737,11 @@ _PAGE = """
                 document.getElementById('warnBanner').style.display = allHomed ? 'none' : 'block';
 
                 // Subsystem health. Bit order must match HEALTH_BITS in pi5_main.
-                // A missing field (older controller) reads as 0x3F = all up.
+                // A missing field (older controller) reads as 0x7F = all up.
                 // A bit can also drop mid-run (compass stops reading), so the
                 // wording is "offline", not "did not start".
-                const HEALTH_NAMES = ['IMU', 'GPS', 'compass', 'power monitor', 'camera', 'audio'];
-                const mask = (s.health === undefined) ? 0x3F : s.health;
+                const HEALTH_NAMES = ['IMU', 'GPS', 'compass', 'power monitor', 'camera', 'audio', 'ToF camera'];
+                const mask = (s.health === undefined) ? 0x7F : s.health;
                 const down = HEALTH_NAMES.filter((_, i) => !((mask >> i) & 1));
                 const dBanner = document.getElementById('degradeBanner');
                 if (down.length) {

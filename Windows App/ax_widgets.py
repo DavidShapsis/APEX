@@ -92,32 +92,143 @@ class Pill(tk.Label):
 
 
 class Rows(tk.Frame):
-    """A well of "name ... value" rows. set() updates one value and its color."""
+    """A well of "name ... value" rows. set() updates one value and its color.
+
+    Drawn as one read-only Text, so the rows can be highlighted with the mouse
+    and copied (Ctrl+C, or right-click). Values are right-aligned with a tab
+    stop that follows the width. While part of it is selected, updates wait,
+    so the 1 s refresh does not wipe the selection."""
+
+    PADX = 8
 
     def __init__(self, app, parent, names, title=None):
         super().__init__(parent, bd=0, highlightthickness=0)
         app.paint(self, bg="panel")
         if title:
             label(app, self, title.upper(), fg="muted", font="label").pack(anchor="w", pady=(6, 2))
-        well = tk.Frame(self, bd=0, highlightthickness=1)
-        app.paint(well, bg="well", highlightbackground="line", highlightcolor="line")
-        well.pack(fill="x")
-        well.columnconfigure(1, weight=1)
-        self.app, self.well, self.values, self.colors = app, well, {}, {}
-        for i, name in enumerate(names):
-            label(app, well, name, fg="muted", bg="well", font="mono").grid(
-                row=i, column=0, sticky="w", padx=(8, 12), pady=1)
-            value = label(app, well, "--", bg="well", font="mono", anchor="e", justify="right")
-            value.grid(row=i, column=1, sticky="e", padx=(0, 8), pady=1)
-            self.values[name] = value
+        self.app, self.names = app, list(names)
+        self.texts = {name: "--" for name in self.names}
+        self.colors = {name: "muted" for name in self.names}
+        self._dirty = False
+        t = self.text = tk.Text(self, height=len(self.names), wrap="none", font=app.fonts["mono"], bd=0,
+                                highlightthickness=1, padx=self.PADX, pady=2, spacing1=1, spacing3=1,
+                                cursor="xterm", takefocus=0, exportselection=True)
+        app.paint(t, bg="well", fg="fg", highlightbackground="line", highlightcolor="line",
+                  selectbackground="accent")
+        t.configure(selectforeground="#ffffff", inactiveselectbackground=app.pal["accent"])
+        t.pack(fill="x")
+        for i, name in enumerate(self.names):
+            t.insert("end", ("\n" if i else "") + name, "name", "\t--", "c_muted")
+        t.configure(state="disabled")
+        t.bind("<Configure>", self._tabs, add="+")
+        t.bind("<<Selection>>", self._flush, add="+")
+        # The page scrolls on the wheel (ScrollFrame); this box itself never should.
+        for seq in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+            t.bind(seq, lambda e: t.after_idle(lambda: t.yview_moveto(0)), add="+")
+        make_copyable(app, t)
+        app.themed.append(self)
+        self.redraw()
+
+    def _tabs(self, event):
+        t = self.text
+        t.configure(tabs=(max(40, event.width - 2 * self.PADX - 4), "right"))
+
+    def redraw(self):
+        t, p = self.text, self.app.pal
+        t.tag_configure("name", foreground=p["muted"])
+        for role in set(self.colors.values()) | {"muted", "fg"}:
+            t.tag_configure("c_" + role, foreground=p[role])
+        t.configure(inactiveselectbackground=p["accent"])
 
     def set(self, name, text, color="fg"):
-        w = self.values[name]
         color = "muted" if text == "--" else color
-        put(w, text=text)
-        if self.colors.get(name) != color:
-            self.colors[name] = color
-            self.app.paint(w, fg=color)
+        if self.texts[name] == text and self.colors[name] == color:
+            return
+        self.texts[name], self.colors[name] = text, color
+        if self.text.tag_ranges("sel"):
+            self._dirty = True              # write it once the selection is gone
+            return
+        self._write(name)
+
+    def _write(self, name):
+        t, color = self.text, self.colors[name]
+        line = self.names.index(name) + 1
+        t.tag_configure("c_" + color, foreground=self.app.pal[color])
+        t.configure(state="normal")
+        t.delete("{}.0".format(line), "{}.end".format(line))
+        t.insert("{}.0".format(line), name, "name", "\t" + self.texts[name], "c_" + color)
+        t.configure(state="disabled")
+
+    def _flush(self, _event=None):
+        if self._dirty and not self.text.tag_ranges("sel"):
+            self._dirty = False
+            for name in self.names:
+                self._write(name)
+
+    def as_text(self):
+        return "\n".join("{}: {}".format(name, self.texts[name]) for name in self.names)
+
+
+# ---------------------------------------------------------------- copying text
+
+def copy_text(widget, text):
+    """Put text on the Windows clipboard."""
+    if text:
+        widget.clipboard_clear()
+        widget.clipboard_append(text)
+
+
+def _popup(app, event, items):
+    """A small right-click menu. items: [(label, callback or None)]."""
+    p = app.pal
+    menu = tk.Menu(app, tearoff=0, bg=p["panel2"], fg=p["fg"], activebackground=p["accent"],
+                   activeforeground="#ffffff", disabledforeground=p["muted"], bd=0)
+    for text, command in items:
+        menu.add_command(label=text, command=command or (lambda: None),
+                         state="normal" if command else "disabled")
+    try:
+        menu.tk_popup(event.x_root, event.y_root)
+    finally:
+        menu.grab_release()
+
+
+def make_copyable(app, t):
+    """Read-only Text: click to focus (so Ctrl+C works), right-click to copy."""
+    t.bind("<Button-1>", lambda e: t.focus_set(), add="+")
+
+    def selected():
+        r = t.tag_ranges("sel")
+        return t.get(r[0], r[1]) if r else ""
+
+    def copy_sel(_e=None):
+        copy_text(t, selected().replace("\t", ": "))
+        return "break"
+
+    t.bind("<Control-c>", copy_sel)
+    t.bind("<Control-C>", copy_sel)
+
+    def menu(event):
+        line = t.get("@{},{} linestart".format(event.x, event.y), "@{},{} lineend".format(event.x, event.y))
+        _popup(app, event, [
+            ("Copy", (lambda: copy_text(t, selected().replace("\t", ": "))) if selected() else None),
+            ("Copy line", (lambda: copy_text(t, line.replace("\t", ": "))) if line.strip() else None),
+            ("Copy all", lambda: copy_text(t, t.get("1.0", "end-1c").replace("\t", ": "))),
+            ("Select all", lambda: (t.focus_set(), t.tag_add("sel", "1.0", "end-1c"))),
+        ])
+    t.bind("<Button-3>", menu, add="+")
+
+
+def install_copy_support(app):
+    """App wide: right-click any text label to copy it. Read-only Text boxes
+    (the log, the JSON tab, the value tables) get make_copyable() themselves."""
+    def label_menu(event):
+        try:
+            text = str(event.widget.cget("text"))
+        except tk.TclError:
+            return
+        if text.strip():
+            _popup(app, event, [("Copy", lambda: copy_text(app, text))])
+    app.bind_class("Label", "<Button-3>", label_menu, add="+")
 
 
 class ScrollFrame(tk.Frame):

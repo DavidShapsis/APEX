@@ -39,7 +39,7 @@ import urllib.parse
 import urllib.request
 import zipfile
 
-LAUNCHER_VERSION = "1.0"
+LAUNCHER_VERSION = "1.1"
 DEFAULT_REPO = "https://github.com/DavidShapsis/APEX/tree/main/Windows App"
 APP_MODULES = ("apex_station",)     # plus every ax_* module
 ENTRY_FILE = "apex_station.py"

@@ -55,6 +55,7 @@ struct ApexState: Decodable, Equatable {
         var power: Bool?
         var camera: Bool?
         var audio: Bool?
+        var tof: Bool?
     }
     struct Health: Decodable, Equatable {
         var ok: Bool?

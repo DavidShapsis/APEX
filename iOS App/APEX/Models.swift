@@ -55,7 +55,7 @@ struct ApexStatus: Decodable, Equatable {
     var wpTotal: Int = 0
     var navMode: Int = 0
     var navPaused: Int = 0
-    var health: Int = 0x3F
+    var health: Int = 0x7F
     var currents: [Int] = Array(repeating: -1, count: 24)
     var gps = GPSInfo()
     /// Battery pack volts (averaged VBAT readings). nil = no fresh reading.
@@ -201,8 +201,8 @@ enum Joint {
 }
 
 enum Subsystem {
-    static let all = ["IMU", "GPS", "Compass", "Power monitor", "Camera", "Audio"]
-    static let icons = ["gyroscope", "location.fill", "safari", "bolt.fill", "camera.fill", "speaker.wave.2.fill"]
+    static let all = ["IMU", "GPS", "Compass", "Power monitor", "Camera", "Audio", "ToF camera"]
+    static let icons = ["gyroscope", "location.fill", "safari", "bolt.fill", "camera.fill", "speaker.wave.2.fill", "dot.radiowaves.left.and.right"]
 }
 
 /// Must match AvoidState.CODES in vision_obstacle.py.

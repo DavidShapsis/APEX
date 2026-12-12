@@ -21,6 +21,7 @@ from tkinter import ttk
 import ax_media
 import ax_models
 import ax_net
+import ax_widgets
 from ax_config import (APP_NAME, VERSION, PALETTES, DEFAULT_LAYOUT, ASSETS, AUTO, APEX_SSID,
                        ui_font, mono_font)
 from ax_ui_layout import LayoutMixin
@@ -113,6 +114,7 @@ class App(LayoutMixin, DriveMixin, NavigateMixin, SystemsMixin, SettingsMixin, t
         self.init_drive()
         self.init_navigate()
         self.build_window()
+        ax_widgets.install_copy_support(self)   # right-click any text to copy it
         self.apply_theme()
         self._apply_icon()
 

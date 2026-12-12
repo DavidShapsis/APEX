@@ -96,6 +96,22 @@ class SystemsMixin:
             self.sys_cards.append((c, column))
             return c
 
+        # ---- avoidance and terrain first: they are the controls on this page, and in
+        # one column (narrow window) the depth view must not be buried under the readouts
+        self.avoid_card = self._toggle_card(card("Obstacle Avoidance", AVOID_INFO, chip=True, column=1),
+                                            "/toggle_avoid", "avoidance toggle")
+        self.terrain_card = self._toggle_card(card("Terrain Check (ToF)", TERRAIN_INFO, chip=True, column=1),
+                                              "/toggle_terrain", "terrain toggle")
+        # Depth view: off by default; the canvas is only packed while it is on.
+        self.tof_view_on = False
+        tc = self.terrain_card
+        self.tof_btn = ttk.Button(tc.body, text="Depth view: off", style="Tall.Off.TButton",
+                                  command=self.toggle_tof_view)
+        self.tof_btn.pack(fill="x", pady=(8, 0))
+        self.tof_canvas = DepthCanvas(self, tc.body)
+        self.tof_note = wrapping(label(self, tc.body, DEPTH_NOTE, fg="muted", font="small"))
+
+
         # ---- sensor readout
         c = card("Sensor Readout", SENSOR_INFO, chip=True)
         self.sensor_card = c
@@ -138,20 +154,6 @@ class SystemsMixin:
         self.d_events = label(self, c.body, "None.", bg="well", font="mono", padx=8, pady=4,
                               justify="left", anchor="w")
         self.d_events.pack(fill="x")
-
-        # ---- avoidance and terrain
-        self.avoid_card = self._toggle_card(card("Obstacle Avoidance", AVOID_INFO, chip=True, column=1),
-                                            "/toggle_avoid", "avoidance toggle")
-        self.terrain_card = self._toggle_card(card("Terrain Check (ToF)", TERRAIN_INFO, chip=True, column=1),
-                                              "/toggle_terrain", "terrain toggle")
-        # Depth view: off by default; the canvas is only packed while it is on.
-        self.tof_view_on = False
-        tc = self.terrain_card
-        self.tof_btn = ttk.Button(tc.body, text="Depth view: off", style="Tall.Off.TButton",
-                                  command=self.toggle_tof_view)
-        self.tof_btn.pack(fill="x", pady=(8, 0))
-        self.tof_canvas = DepthCanvas(self, tc.body)
-        self.tof_note = wrapping(label(self, tc.body, DEPTH_NOTE, fg="muted", font="small"))
 
         # ---- subsystems
         c = card("Subsystems", "Health bits reported by pi5_main.py. A subsystem can also drop out mid-run, "
@@ -208,9 +210,11 @@ class SystemsMixin:
         self.sys_columns[0].grid(row=0, column=0, sticky="new", padx=(0, 4 if two else 0))
         self.sys_columns[1].grid(row=0 if two else 1, column=1 if two else 0, sticky="new",
                                  padx=(4 if two else 0, 0))
+        if not two:
+            self.sys_columns[1].grid_forget()      # one column: every card, in creation order
         for card, column in self.sys_cards:
             card.pack_forget()
-            card.pack(in_=self.sys_columns[column], fill="x", pady=(0, 8))
+            card.pack(in_=self.sys_columns[column if two else 0], fill="x", pady=(0, 8))
             card.lift()
 
     def _toggle_card(self, card, path, name):
@@ -373,7 +377,7 @@ class SystemsMixin:
         flag(self.r_sub, "Overall", ok, "--" if ok is None else "All up" if ok
              else "Down: " + ", ".join(health.get("offline") or []))
         subs = health.get("subsystems") or {}
-        for name, key in zip(SUBSYSTEMS, ("imu", "gps", "compass", "power", "camera", "audio")):
+        for name, key in zip(SUBSYSTEMS, ("imu", "gps", "compass", "power", "camera", "audio", "tof")):
             flag(self.r_sub, name, subs.get(key), m.up_down(subs.get(key)))
         flag(self.r_sub, "Camera frame age", dig(doc, "camera", "live"),
              m.fmt(dig(doc, "camera", "frame_age_s"), 2, " s"))

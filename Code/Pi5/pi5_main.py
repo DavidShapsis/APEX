@@ -298,7 +298,10 @@ YAW_FULL_SPIN_DEG = 90.0
 # (bit i set = subsystem i came up at boot). The dashboard decodes this to
 # show a 'running degraded' banner. Obstacle avoidance is NOT here -- the
 # existing avoid_available field already carries it.
-HEALTH_BITS = ('imu', 'gps', 'compass', 'power', 'camera', 'audio')
+# 'tof' (bit 6) is the Arducam ToF camera: up while the terrain worker is
+# receiving frames, so it behaves like the IMU or GPS. The live depth PICTURE
+# is separate and only streams while a viewer has it open (/tof_feed).
+HEALTH_BITS = ('imu', 'gps', 'compass', 'power', 'camera', 'audio', 'tof')
 
 # Magnetic declination at the operating area, degrees, EAST positive. The
 # compass measures magnetic north; GPS waypoint bearings -- and the lat/lon you
@@ -317,6 +320,9 @@ HEADING_MAX_AGE_S = 3.0
 # with a frozen lat/lon, so bearing-to-waypoint stops changing. GGA is 1 Hz;
 # allow a few missed sentences before treating the fix as stale.
 GPS_FIX_MAX_AGE_S = 5.0
+# ToF camera: the worker reads ~30 fps; no new frame for this long means the
+# camera or its CSI link died, and the 'tof' subsystem reports offline.
+TOF_MAX_AGE_S = 2.0
 # Picos report currents every 200 ms; older than this shows as "no data".
 MOTOR_CURRENT_MAX_AGE_S = 1.0
 # 3S pack (VBAT lines, averaged). Separate from LOW_VOLT_THRESHOLD, which is
@@ -2004,6 +2010,7 @@ def main():
             terrain = None
     else:
         disp.line("ToF            no lib")
+    health['tof'] = terrain is not None
     # Set APEX_TERRAIN_LOG_DIR to get one CSV per walk (for the experiment);
     # APEX_TERRAIN_LABEL tags the file name, e.g. the test condition.
     terrain_log_dir = os.environ.get('APEX_TERRAIN_LOG_DIR', '')
@@ -2181,6 +2188,10 @@ def main():
                     # Recovers on its own: down only while a fix we once had
                     # has gone quiet, up again as soon as it returns.
                     controller.subsystem_health['gps'] = not fix_stale
+                if terrain is not None:
+                    # Same idea for the ToF camera: fine at boot but no longer
+                    # delivering frames lights the degrade banner.
+                    controller.subsystem_health['tof'] = terrain.frame_age() < TOF_MAX_AGE_S
 
                 if nav_s["heading"] is not None and nav_s["heading_t"] != last_heading_t:
                     last_heading_t = nav_s["heading_t"]

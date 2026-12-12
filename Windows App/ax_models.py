@@ -13,7 +13,7 @@ def default_status():
         "homed": [0, 0, 0, 0], "standing": 0, "walking": 0, "deactivated": [0, 0, 0, 0],
         "avoid_available": 0, "avoid_enabled": 0, "avoid_state": 0, "avoid_steer": 0,
         "avoid_stride": 100, "wp_index": 0, "wp_total": 0, "nav_mode": 0, "nav_paused": 0,
-        "health": 0x3F, "currents": [-1] * 24,
+        "health": 0x7F, "currents": [-1] * 24,
         "gps": {"fix": 0, "sats": 0, "lat": None, "lon": None, "heading": None},
         "pack_volts": None, "terrain_available": 0, "terrain_enabled": 0, "terrain_state": 0,
         "terrain_stride": 100, "terrain_side": 0, "terrain_legs": [0, 0, 0, 0],

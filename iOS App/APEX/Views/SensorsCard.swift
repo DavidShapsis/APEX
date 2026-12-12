@@ -95,6 +95,7 @@ struct SensorsCard: View {
             row("Power monitor", upDown(s?.power), good: s?.power)
             row("Camera", upDown(s?.camera), good: s?.camera)
             row("Audio", upDown(s?.audio), good: s?.audio)
+            row("ToF camera", upDown(s?.tof), good: s?.tof)
             row("Camera frame age", fmt(camera?.frame_age_s, 2, " s"), good: camera?.live)
         }
     }

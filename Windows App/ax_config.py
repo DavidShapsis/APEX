@@ -5,7 +5,7 @@ import os
 import tkinter.font as tkfont
 
 APP_NAME = "APEX Mission Control"
-VERSION = "1.0"
+VERSION = "1.1"
 
 # Robot network. The Pi hosts APEXWifi with NetworkManager "shared" mode and is
 # 10.42.0.1 on it. stream_server.py listens on 5000, and also on 80 when it can.
@@ -25,7 +25,7 @@ WARN_MA, HIGH_MA = 5000, 8000
 
 LEG_NAMES = ["FL", "FR", "RR", "RL"]
 JOINT_NAMES = ["Roll", "Pitch", "Knee"]
-SUBSYSTEMS = ["IMU", "GPS", "Compass", "Power monitor", "Camera", "Audio"]
+SUBSYSTEMS = ["IMU", "GPS", "Compass", "Power monitor", "Camera", "Audio", "ToF camera"]
 
 # "night" matches Theme.swift in the iOS app.
 PALETTES = {

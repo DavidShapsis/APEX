@@ -30,6 +30,10 @@ laptop is on APEXWifi, and separately whether the robot answers. To reach it ove
 another network, type its address in Settings, Robot.
 
 ## Notes
+- Copying text: drag to highlight any of the value tables or the log, then Ctrl+C,
+  or right-click for Copy, Copy line and Copy all. Right-click any other text to copy it.
+  All fields tab: right-click a row, or select rows and Ctrl+C.
+- Depth view: Systems, Terrain Check (ToF), "Depth view". It streams only while on.
 - Minimizing the app stops polling, so a manual walk settles to a stand after 3 s,
   the same as backgrounding the iOS app.
 - Photos and videos: `Pictures\APEX`. Session logs and settings: next to the .exe.

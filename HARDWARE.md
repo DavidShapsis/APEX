@@ -377,6 +377,20 @@ it is closer than the minimum range.
 - For terrain, use the 2000 mm range: everything the feet need is within
   about 1.5 m, and `--range 2000` gives the viewer twice the color detail.
 
+**ToF as a subsystem**
+
+The ToF camera is the seventh subsystem health bit (`tof`, bit 6 of `health`,
+after imu, gps, compass, power, camera, audio), so it appears in every
+Subsystems list and in the "running degraded" banner like the IMU or GPS.
+It is up while the ToF worker keeps receiving frames and goes offline if none
+arrive for 2 s (`TOF_MAX_AGE_S` in `pi5_main.py`), or if the camera did not
+start at boot. `/api/state` carries it as `health.subsystems.tof` and in a
+`tof` block (`valid`, `view_available`, `view_path`, `viewers`,
+`max_viewers`). The health bit costs nothing extra on the wire; the depth
+picture below is separate and only streams while someone has it open. An
+older Pi that still sends a 6-bit mask shows ToF as offline in the new apps
+until it is updated.
+
 **Live depth view in the dashboard and the apps**
 
 Once the robot runs `pi5_main.py` with the camera up, the web dashboard, the
@@ -400,6 +414,30 @@ at `/tof_feed` (`Code/Pi5/tof_preview.py`). It is kept light on the Wi-Fi:
 | Streams fine but confidence about 8 everywhere and depth random | camera stuck in a bad power-up state: shut the Pi down, unplug and replug the camera (ribbon and 5 V), boot again. This fixed it on the Pi 4 bench. Otherwise check the 5 V lead and film on either window |
 | Blank image with the lens on a surface | closer than the minimum range; hold it 0.5 m or more away |
 | Floor reads tilted or offset | `MOUNT_PITCH_DOWN_DEG` or `MOUNT_Z_CM` does not match the real mount |
+| Floor reads as a wall, or the picture is upside down | `MOUNT_FLIPPED` does not match how the camera is turned (see below) |
+
+**Camera orientation (check this if the camera is turned upside down)**
+
+The camera may need to be mounted rotated 180 degrees, depending on where the
+ribbon cable has to exit. The terrain code assumes an upright picture, so the
+mount and the code must agree:
+
+1. Set `MOUNT_FLIPPED = True` in `Code/Pi5/tof_terrain.py` if the camera is
+   upside down, `False` if it is upright. It rotates every frame 180 degrees
+   before anything else uses it, so the terrain check and the Depth view in the
+   dashboard and apps are both corrected.
+2. `tof_viewer.py` (the bench viewer) does NOT read that setting. It always
+   shows the raw picture, so it will look upside down on an inverted camera.
+3. Check by eye in the Depth view: the floor close to the robot should be at the
+   bottom of the picture and the far floor at the top. If it is the other way
+   around, the flag is wrong.
+4. Re-measure after any remount: the camera height `MOUNT_Z_CM`, its distance
+   forward `MOUNT_Y_CM` and its downward angle `MOUNT_PITCH_DOWN_DEG` change when
+   the camera is turned over, if the lens is not at the exact center of the
+   board. Then run `python tof_terrain.py --calibrate` with the robot standing
+   level on a flat floor, and `--coverage` to see what the mount can see.
+5. The flip only rotates the picture about the lens axis. It cannot fix a camera
+   that is also tilted a different way; that goes in `MOUNT_PITCH_DOWN_DEG`.
 
 ---
 

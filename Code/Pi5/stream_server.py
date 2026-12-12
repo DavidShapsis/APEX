@@ -104,7 +104,7 @@ class RobodogStreamer(Node):
             'avoid_available': 0, 'avoid_enabled': 0, 'avoid_state': 0,
             'avoid_steer': 0, 'avoid_stride': 100,
             'wp_index': 0, 'wp_total': 0, 'nav_mode': 0, 'nav_paused': 0,
-            'health': 0x3F,   # 6 bits, all subsystems assumed up until told otherwise
+            'health': 0x7F,   # 7 bits, all subsystems assumed up until told otherwise
             'currents': [-1] * 24,
             'gps': {'fix': 0, 'sats': 0, 'lat': None, 'lon': None, 'heading': None},
             'power': {'valid': 0, 'amps': None, 'volts': None},
@@ -153,7 +153,7 @@ class RobodogStreamer(Node):
                 'avoid_available': 0, 'avoid_enabled': 0, 'avoid_state': 0,
                 'avoid_steer': 0, 'avoid_stride': 100,
                 'wp_index': 0, 'wp_total': 0, 'nav_mode': 0, 'nav_paused': 0,
-                'health': 0x3F,
+                'health': 0x7F,
                 'currents': [-1] * 24,
                 'gps': {'fix': 0, 'sats': 0, 'lat': None, 'lon': None, 'heading': None},
                 'power': {'valid': 0, 'amps': None, 'volts': None},
@@ -442,7 +442,7 @@ class RobodogStreamer(Node):
     # Names for the numeric codes in the status message. HEALTH_NAMES must match
     # HEALTH_BITS in pi5_main.py; AVOID_STATE_NAMES must match AvoidState.CODES
     # in vision_obstacle.py.
-    HEALTH_NAMES = ('imu', 'gps', 'compass', 'power', 'camera', 'audio')
+    HEALTH_NAMES = ('imu', 'gps', 'compass', 'power', 'camera', 'audio', 'tof')
     JOINT_NAMES = ('roll', 'pitch', 'knee')
     AVOID_STATE_NAMES = ('off', 'clear', 'avoiding', 'clearing', 'blocked', 'escape')
     # Must match TerrainState.CODES / SIDE_CODES and Foothold.CODES in tof_terrain.py.
@@ -502,7 +502,7 @@ class RobodogStreamer(Node):
                 'encoder_errors': diag[i]['enc_errors'],
             })
 
-        mask = s.get('health', 0x3F)
+        mask = s.get('health', 0x7F)
         health = {name: bool((mask >> i) & 1)
                   for i, name in enumerate(self.HEALTH_NAMES)}
 
@@ -564,6 +564,16 @@ class RobodogStreamer(Node):
                 'valid': bool((s.get('imu') or {}).get('valid')),
                 'roll_deg': (s.get('imu') or {}).get('roll'),     # + = right side down
                 'pitch_deg': (s.get('imu') or {}).get('pitch'),   # + = nose up (if mounted right)
+            },
+            # ToF camera as a sensor, like imu/gps. 'valid' is the live health
+            # bit (frames arriving). The depth picture itself is opt-in:
+            # nothing is sent until a client opens /tof_feed.
+            'tof': {
+                'valid': health.get('tof', False),
+                'view_available': self.tof_source is not None,
+                'view_path': '/tof_feed',
+                'viewers': self.tof_viewers,
+                'max_viewers': tof_preview.MAX_VIEWERS,
             },
             'pico_firmware_expected': fw_expected,
             'power': power,

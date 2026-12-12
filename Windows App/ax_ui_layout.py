@@ -9,7 +9,8 @@ from tkinter import ttk
 
 import ax_models
 from ax_config import APP_NAME, APEX_SSID, AUTO, DEFAULT_LAYOUT, SUBSYSTEMS
-from ax_widgets import IconButton, Pill, Rail, Rows, ScrollFrame, frame, label, put, wrapping
+from ax_widgets import (IconButton, Pill, Rail, Rows, ScrollFrame, _popup, copy_text, frame, label,
+                        make_copyable, put, wrapping)
 
 VIEWS = ("Drive", "Navigate", "Systems")
 
@@ -301,6 +302,28 @@ class LayoutMixin:
         tv.configure(yscrollcommand=sb.set)
         sb.pack(side="right", fill="y")
         tv.pack(side="left", fill="both", expand=True)
+        tv.bind("<Control-c>", lambda e: self._copy_fields(selected_only=True))
+        tv.bind("<Button-3>", self._fields_menu, add="+")
+
+    def _fields_text(self, items):
+        tv = self.fields_tv
+        return "\n".join("{}: {}".format(*tv.item(i, "values")[:2]) for i in items)
+
+    def _copy_fields(self, selected_only):
+        tv = self.fields_tv
+        items = tv.selection() if selected_only else tv.get_children()
+        copy_text(self, self._fields_text(items))
+        return "break"
+
+    def _fields_menu(self, event):
+        tv = self.fields_tv
+        row = tv.identify_row(event.y)
+        if row and row not in tv.selection():
+            tv.selection_set(row)
+        _popup(self, event, [
+            ("Copy", (lambda: self._copy_fields(True)) if tv.selection() else None),
+            ("Copy all", lambda: self._copy_fields(False)),
+        ])
 
     def _text(self, parent, wrap):
         t = tk.Text(parent, wrap=wrap, font=self.fonts["mono"], height=3, width=20, relief="flat", bd=0,
@@ -310,6 +333,7 @@ class LayoutMixin:
         t.configure(yscrollcommand=sb.set)
         sb.pack(side="right", fill="y")
         t.pack(side="left", fill="both", expand=True)
+        make_copyable(self, t)
         return t
 
     def theme_text_tags(self):
