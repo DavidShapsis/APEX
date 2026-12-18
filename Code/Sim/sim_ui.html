@@ -1,0 +1,410 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>APEX simulator</title>
+<style>
+:root{--bg:#08080a;--panel:#141417;--panel2:#1c1c21;--well:#0c0c0f;--line:#2a2a31;--fg:#e9e9ec;--muted:#8b8b95;
+--accent:#e01020;--amber:#f0a020;--good:#4ade80;--bad:#ff3b30;--blue:#4aa3ff;--violet:#b48cff;--orange:#ff9a3c}
+*{box-sizing:border-box}
+html,body{margin:0;background:var(--bg);color:var(--fg);font:13px/1.35 system-ui,Segoe UI,sans-serif}
+header{display:flex;flex-wrap:wrap;gap:8px 14px;align-items:center;padding:8px 12px;background:var(--panel);border-bottom:1px solid var(--line);position:sticky;top:0;z-index:5}
+h1{font-size:15px;margin:0 8px 0 0;letter-spacing:.04em}
+h1 b{color:var(--accent)}
+button,select{background:var(--panel2);color:var(--fg);border:1px solid var(--line);border-radius:5px;padding:5px 10px;font:inherit;cursor:pointer}
+button:hover{background:#26262d}
+button.go{background:#0c2a16;border-color:#1c7a3e;color:#7ff0a8}
+button.stop{background:#240a0d;border-color:#7a1018;color:#ff9098}
+button.on{background:#3a1015;border-color:#a3202c}
+.grp{display:flex;gap:5px;align-items:center}
+.grp label{color:var(--muted)}
+input[type=range]{accent-color:var(--accent);width:150px}
+main{display:grid;grid-template-columns:minmax(560px,1.55fr) minmax(380px,1fr);gap:10px;padding:10px}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:8px 10px;min-width:0}
+.card h2{font-size:11px;margin:0 0 6px;color:var(--muted);text-transform:uppercase;letter-spacing:.08em;font-weight:600;display:flex;justify-content:space-between;gap:8px}
+canvas{display:block;width:100%;background:var(--well);border-radius:5px}
+.col{display:flex;flex-direction:column;gap:10px;min-width:0}
+.chips{display:flex;flex-wrap:wrap;gap:5px}
+.chip{background:var(--panel2);border:1px solid var(--line);border-radius:999px;padding:2px 9px;font-family:ui-monospace,Consolas,monospace;font-size:12px;white-space:nowrap}
+.chip.good{color:var(--good);border-color:#1c5a34}.chip.bad{color:var(--bad);border-color:#7a1018}.chip.amber{color:var(--amber);border-color:#6a4a10}
+.banner{display:none;margin:6px 0 0;padding:6px 9px;border-radius:5px;background:#3a1015;border:1px solid #a3202c;color:#ffb3b8;font-weight:600}
+table{border-collapse:collapse;width:100%;font-family:ui-monospace,Consolas,monospace;font-size:12px}
+th,td{padding:3px 5px;border-bottom:1px solid var(--line);text-align:left;white-space:nowrap}
+th{color:var(--muted);font-weight:600;font-family:system-ui}
+tr.legrow td{background:var(--panel2);font-family:system-ui;font-weight:700}
+tr.wrong td{background:#2a0e12}
+.bar{display:inline-block;width:70px;height:9px;background:#000;border:1px solid var(--line);position:relative;vertical-align:middle;border-radius:2px;overflow:hidden}
+.bar i{position:absolute;top:0;bottom:0;display:block}
+.bar.mid::after{content:"";position:absolute;left:50%;top:0;bottom:0;width:1px;background:#555}
+.flag{display:inline-flex;align-items:center;gap:3px;color:var(--muted)}
+.flag input{accent-color:var(--accent)}
+.warn{color:var(--bad);font-weight:700}
+.ok{color:var(--good)}
+.faults{display:flex;flex-wrap:wrap;gap:4px}
+.faults button{font-size:11px;padding:3px 7px}
+#log div{font-family:ui-monospace,Consolas,monospace;font-size:12px;color:var(--muted)}
+.legend{display:flex;gap:10px;flex-wrap:wrap;font-size:11px;color:var(--muted);margin-top:4px}
+.legend span::before{content:"";display:inline-block;width:10px;height:3px;margin-right:4px;vertical-align:middle;background:var(--c)}
+.small{font-size:11px;color:var(--muted)}
+@media (max-width:1100px){main{grid-template-columns:1fr}}
+</style>
+</head>
+<body>
+<header>
+  <h1>APEX <b>SIM</b></h1>
+  <div class="grp">
+    <button id="bHome" title="Home all four legs, one request each">Home all</button>
+    <button id="bStand">Stand</button>
+    <button id="bGo" class="go">Go</button>
+    <button id="bStop" class="stop">Stop</button>
+  </div>
+  <div class="grp"><label for="steer">Steer</label><input id="steer" type="range" min="-90" max="90" value="0">
+    <span id="steerVal" class="chip">0&deg;</span><button id="bStraight">Straight</button></div>
+  <div class="grp"><label>Sim speed</label>
+    <select id="speed"><option value="1">1x</option><option value="2">2x</option><option value="5">5x</option><option value="10">10x</option></select></div>
+  <div class="grp">
+    <button id="bAvoid" title="Vision obstacle avoidance">Avoidance</button>
+    <button id="bTerrain" title="ToF terrain check">Terrain check</button>
+    <button id="bHold">March in place</button>
+  </div>
+  <div class="grp">
+    <button id="bObs">+ Box ahead</button><button id="bClearObs">Clear boxes</button>
+    <button id="bCharge">Recharge</button><button id="bReset">Reset</button>
+  </div>
+  <span id="conn" class="chip">connecting</span>
+</header>
+<main>
+  <div class="col">
+    <div class="card">
+      <h2><span>Robot, 3D</span><span class="small">drag to orbit, wheel to zoom, double-click to reset view</span></h2>
+      <canvas id="view" width="1100" height="600"></canvas>
+      <div id="banner" class="banner"></div>
+      <div class="legend" id="legLegend"></div>
+    </div>
+    <div class="card">
+      <h2><span>Joints: PID, current and reverse flags</span><span class="small">flag column = firmware <code>reverse</code>; "hw" = what your hardware needs</span></h2>
+      <table id="joints"></table>
+    </div>
+    <div class="card">
+      <h2><span>PID scope</span>
+        <span><select id="selLeg"><option value="0">FL</option><option value="1">FR</option><option value="2">RR</option><option value="3">RL</option></select>
+        <select id="selJoint"><option value="0">roll</option><option value="1" selected>pitch</option><option value="2">knee</option></select></span></h2>
+      <canvas id="scPid" width="1100" height="190"></canvas>
+      <div class="legend"><span style="--c:#fff">target</span><span style="--c:#4ade80">encoder angle</span><span style="--c:#ff3b30">duty (x40+mid)</span></div>
+    </div>
+  </div>
+  <div class="col">
+    <div class="card">
+      <h2><span>Status</span><span id="tClock" class="small"></span></h2>
+      <div class="chips" id="chips"></div>
+      <div class="chips" id="health" style="margin-top:6px"></div>
+    </div>
+    <div class="card">
+      <h2><span>Top-down map</span><span class="small" id="mapNote"></span></h2>
+      <canvas id="map" width="700" height="460"></canvas>
+      <div class="legend"><span style="--c:#4aa3ff">trail</span><span style="--c:#4ade80">true heading</span><span style="--c:#ff3b30">compass reading</span><span style="--c:#f0a020">ToF view</span></div>
+    </div>
+    <div class="card">
+      <h2><span>ToF depth camera</span><span class="small" id="tofNote"></span></h2>
+      <canvas id="tof" width="320" height="240" style="image-rendering:pixelated"></canvas>
+      <div class="legend"><span style="--c:#f00">near</span><span style="--c:#f90">0.5 m</span><span style="--c:#1c3">1 m</span><span style="--c:#16f">1.5 m</span><span style="--c:#93e">2 m</span><span style="--c:#000">no return</span></div>
+    </div>
+    <div class="card">
+      <h2><span>Motor current, all 12 joints (A)</span><span class="small" id="curNote"></span></h2>
+      <canvas id="scCur" width="700" height="170"></canvas>
+      <div class="legend"><span style="--c:#4aa3ff">FL</span><span style="--c:#4ade80">FR</span><span style="--c:#ff9a3c">RR</span><span style="--c:#b48cff">RL</span><span style="--c:#8b8b95">pack A (right scale)</span></div>
+    </div>
+    <div class="card">
+      <h2><span>Pack voltage, IMU, compass error, ToF range</span></h2>
+      <canvas id="scMisc" width="700" height="170"></canvas>
+      <div class="legend"><span style="--c:#22d3ee">pack V (9-13)</span><span style="--c:#fff">roll</span><span style="--c:#4ade80">pitch</span><span style="--c:#ff3b30">compass error</span><span style="--c:#f0a020">ToF cm</span></div>
+    </div>
+    <div class="card">
+      <h2><span>Faults</span><span class="small">click to inject or clear</span></h2>
+      <div class="faults" id="faults"></div>
+    </div>
+    <div class="card"><h2>Events</h2><div id="log"></div></div>
+  </div>
+</main>
+<script>
+"use strict";
+const $=id=>document.getElementById(id);
+const LEGC=['#4aa3ff','#4ade80','#ff9a3c','#b48cff'];
+const NAMES=['FL','FR','RR','RL'], JN=['roll','pitch','knee'];
+let V=null, SC=[], faultsAll={}, faultsOn={}, connected=false;
+
+/* ---------------- HTTP ---------------- */
+async function post(p,b){try{const r=await fetch(p,{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:new URLSearchParams(b||{})});return await r.json().catch(()=>({}));}catch(e){return {}}}
+const getj=async p=>{const r=await fetch(p);return r.json();};
+
+/* ---------------- controls ---------------- */
+$('bHome').onclick=async()=>{for(let i=0;i<4;i++)await post('/home_leg',{leg:i});};
+$('bStand').onclick=()=>post('/stand');
+$('bGo').onclick=()=>post('/go');
+$('bStop').onclick=()=>post('/stop');
+$('steer').oninput=e=>{$('steerVal').textContent=e.target.value+'\u00b0';post('/set_direction',{angle:e.target.value});};
+$('bStraight').onclick=()=>{$('steer').value=0;$('steerVal').textContent='0\u00b0';post('/set_direction',{angle:0});};
+$('speed').onchange=e=>post('/sim/speed',{x:e.target.value});
+$('bAvoid').onclick=()=>post('/toggle_avoid');
+$('bTerrain').onclick=()=>post('/toggle_terrain');
+$('bHold').onclick=()=>post('/manual_hold',{on:V&&V.manual_hold?0:1});
+$('bObs').onclick=()=>{if(!V)return;const h=V.heading*Math.PI/180;post('/sim/obstacle',{x:V.x+1.2*Math.sin(h),y:V.y+1.2*Math.cos(h),w:.5,d:.4,h:.4});};
+$('bClearObs').onclick=()=>post('/sim/obstacle',{clear:1});
+$('bCharge').onclick=()=>post('/sim/battery',{soc:1});
+$('bReset').onclick=()=>post('/sim/reset');
+setInterval(()=>{if(!V)return; /* keep the operator heartbeat alive, as the app does */ fetch('/status').catch(()=>{});},1000);
+
+/* ---------------- 3D view ---------------- */
+const cam={az:-35,el:30,zoom:1};
+(function(){const c=$('view');let drag=null;
+ c.onmousedown=e=>{drag=[e.clientX,e.clientY];};
+ window.onmouseup=()=>drag=null;
+ window.onmousemove=e=>{if(!drag)return;cam.az-= (e.clientX-drag[0])*.4;cam.el=Math.max(4,Math.min(88,cam.el+(e.clientY-drag[1])*.3));drag=[e.clientX,e.clientY];};
+ c.onwheel=e=>{e.preventDefault();cam.zoom=Math.max(.4,Math.min(4,cam.zoom*(e.deltaY<0?1.1:.9)));};
+ c.ondblclick=()=>{cam.az=-35;cam.el=30;cam.zoom=1;};})();
+
+function makeProj(canvas,target){
+  const a=cam.az*Math.PI/180,e=cam.el*Math.PI/180,ca=Math.cos(a),sa=Math.sin(a),ce=Math.cos(e),se=Math.sin(e);
+  const W=canvas.width,H=canvas.height,scale=H/135*cam.zoom,F=520,D=330;
+  return function(x,y,z){ /* cm, world: x east, y north, z up */
+    const vx=x-target[0],vy=y-target[1],vz=z-target[2];
+    const x1=vx*ca-vy*sa,y1=vx*sa+vy*ca;
+    const up=vz*ce+y1*se,depth=y1*ce-vz*se;
+    const k=F/(F+depth+D);
+    return [W/2+x1*k*scale,H*0.56-up*k*scale,depth,k];
+  };
+}
+
+function bodyToWorld(V,p){ /* body frame point (cm, z down) -> world cm, z up, with tilt */
+  const yaw=-V.heading*Math.PI/180,cy=Math.cos(yaw),sy=Math.sin(yaw);
+  const r=V.roll*Math.PI/180,pt=V.pitch*Math.PI/180;
+  let x=p[0],y=p[1],z=V.stand_height-p[2];       /* z up, 0 at the ground when standing */
+  /* roll: + right side down, about the forward axis; pitch: + nose up, about the right axis */
+  const z1=z-x*Math.sin(r)*0.8, x1=x;
+  const z2=z1+y*Math.sin(pt)*0.8;
+  return [V.x*100+x1*cy-y*sy, V.y*100+x1*sy+y*cy, z2];
+}
+
+function line(g,a,b,col,w){g.strokeStyle=col;g.lineWidth=w;g.beginPath();g.moveTo(a[0],a[1]);g.lineTo(b[0],b[1]);g.stroke();}
+
+function drawView(){
+  const c=$('view'),g=c.getContext('2d');g.clearRect(0,0,c.width,c.height);
+  g.fillStyle='#0c0c0f';g.fillRect(0,0,c.width,c.height);
+  if(!V){return;}
+  const tgt=[V.x*100,V.y*100,18],P=makeProj(c,tgt);
+  /* ground grid, fixed in the world (50 cm), so walking is visible */
+  const gs=50,R=450,gx0=Math.floor((tgt[0]-R)/gs)*gs,gy0=Math.floor((tgt[1]-R)/gs)*gs;
+  g.lineWidth=1;
+  for(let x=gx0;x<=tgt[0]+R;x+=gs){g.strokeStyle=(x%250===0)?'#2c2c36':'#1b1b22';const a=P(x,tgt[1]-R,0),b=P(x,tgt[1]+R,0);g.beginPath();g.moveTo(a[0],a[1]);g.lineTo(b[0],b[1]);g.stroke();}
+  for(let y=gy0;y<=tgt[1]+R;y+=gs){g.strokeStyle=(y%250===0)?'#2c2c36':'#1b1b22';const a=P(tgt[0]-R,y,0),b=P(tgt[0]+R,y,0);g.beginPath();g.moveTo(a[0],a[1]);g.lineTo(b[0],b[1]);g.stroke();}
+  /* north marker */
+  {const a=P(tgt[0],tgt[1]+R,0);g.fillStyle='#8b8b95';g.font='12px system-ui';g.fillText('N',a[0]-4,a[1]-4);}
+  /* trail and footprints */
+  g.strokeStyle='#4aa3ff55';g.lineWidth=2;g.beginPath();
+  V.trail.forEach((t,i)=>{const p=P(t[0]*100,t[1]*100,0);i?g.lineTo(p[0],p[1]):g.moveTo(p[0],p[1]);});g.stroke();
+  V.prints.forEach(pr=>{const p=P(pr[1]*100,pr[2]*100,0);g.fillStyle=LEGC[NAMES.indexOf(pr[0])]+'66';g.beginPath();g.arc(p[0],p[1],3*p[3],0,7);g.fill();});
+  /* obstacles: boxes */
+  V.obstacles.forEach(o=>{const x0=(o.x-o.w/2)*100,x1=(o.x+o.w/2)*100,y0=(o.y-o.d/2)*100,y1=(o.y+o.d/2)*100,h=o.h*100;
+    const T=[[x0,y0],[x1,y0],[x1,y1],[x0,y1]];
+    const bot=T.map(t=>P(t[0],t[1],0)),top=T.map(t=>P(t[0],t[1],h));
+    g.fillStyle='#8a4632';g.strokeStyle='#d98a6a';g.lineWidth=1.2;
+    for(let i=0;i<4;i++){const j=(i+1)%4;g.beginPath();g.moveTo(bot[i][0],bot[i][1]);g.lineTo(bot[j][0],bot[j][1]);g.lineTo(top[j][0],top[j][1]);g.lineTo(top[i][0],top[i][1]);g.closePath();g.fill();g.stroke();}
+    g.fillStyle='#b5634a';g.beginPath();top.forEach((p,i)=>i?g.lineTo(p[0],p[1]):g.moveTo(p[0],p[1]));g.closePath();g.fill();g.stroke();});
+  /* waypoints */
+  (V.waypoints||[]).forEach((w,i)=>{const a=P(w[0]*100,w[1]*100,0),b=P(w[0]*100,w[1]*100,40);line(g,a,b,i<V.wp_index?'#4ade80':'#f0a020',2);g.fillStyle='#f0a020';g.beginPath();g.arc(b[0],b[1],5,0,7);g.fill();});
+  /* support polygon on the ground and the centre of mass */
+  const feetW=V.legs.map(l=>l.nodes?bodyToWorld(V,l.nodes.foot):null);
+  const pl=V.legs.map((l,i)=>l.planted&&feetW[i]?i:-1).filter(i=>i>=0);
+  const gcol=V.margin_cm>=0?'#4ade80':'#ff3b30';
+  if(pl.length>=2){g.fillStyle=gcol+'22';g.strokeStyle=gcol+'aa';g.lineWidth=1.5;g.beginPath();
+    const pts=pl.map(i=>P(feetW[i][0],feetW[i][1],0));
+    /* order around the centroid */
+    const cx=pts.reduce((s,p)=>s+p[0],0)/pts.length,cy=pts.reduce((s,p)=>s+p[1],0)/pts.length;
+    pts.sort((a,b)=>Math.atan2(a[1]-cy,a[0]-cx)-Math.atan2(b[1]-cy,b[0]-cx));
+    pts.forEach((p,i)=>i?g.lineTo(p[0],p[1]):g.moveTo(p[0],p[1]));g.closePath();g.fill();g.stroke();}
+  const com=P(V.x*100,V.y*100,0);g.strokeStyle=gcol;g.lineWidth=2;g.beginPath();g.arc(com[0],com[1],6,0,7);g.moveTo(com[0]-9,com[1]);g.lineTo(com[0]+9,com[1]);g.moveTo(com[0],com[1]-9);g.lineTo(com[0],com[1]+9);g.stroke();
+  /* body and legs, back to front */
+  const bl=V.body_len/2,bw=V.body_wid/2;
+  const corner=[[-bw,bl],[bw,bl],[bw,-bl],[-bw,-bl]].map(p=>P(...bodyToWorld(V,[p[0],p[1],0])));
+  const nose=P(...bodyToWorld(V,[0,bl+14,0]));
+  const items=[];
+  V.legs.forEach((l,i)=>{if(!l.nodes)return;const n=l.nodes;
+    const pts=['hip','shoulder','knee','foot'].map(k=>bodyToWorld(V,n[k]));
+    const pr=pts.map(p=>P(...p));
+    items.push({d:(pr[0][2]+pr[3][2])/2,leg:i,pr,l});});
+  items.sort((a,b)=>b.d-a.d);
+  /* body slab */
+  g.fillStyle='#2a2a33dd';g.strokeStyle='#7a7a88';g.lineWidth=2;g.beginPath();corner.forEach((p,i)=>i?g.lineTo(p[0],p[1]):g.moveTo(p[0],p[1]));g.closePath();g.fill();g.stroke();
+  g.fillStyle='#e01020';g.beginPath();const fa=corner[0],fb=corner[1];g.moveTo(fa[0],fa[1]);g.lineTo(fb[0],fb[1]);g.lineTo(nose[0],nose[1]);g.closePath();g.fill();
+  g.fillStyle='#e9e9ec';g.font='bold 12px system-ui';g.fillText('FRONT',nose[0]-18,nose[1]-6);
+  items.forEach(it=>{const l=it.l,col=l.aborted?'#ff3b30':l.link_down?'#555':LEGC[it.leg],w=l.swing?5:4;
+    const [h,s,k,f]=it.pr;
+    line(g,h,s,col,w*0.8);line(g,s,k,col,w);line(g,k,f,col,w*0.9);
+    g.fillStyle='#e9e9ec';[s,k].forEach(p=>{g.beginPath();g.arc(p[0],p[1],3.2,0,7);g.fill();});
+    /* wrong-flag markers on the joint they belong to */
+    const marks=[s,s,k]; /* roll at shoulder, pitch at the hip-to-knee pivot, knee at the knee */
+    l.joints.forEach((j,ji)=>{if(!j.wrong)return;const m=ji===1?h:marks[ji];g.fillStyle='#ff3b30';g.beginPath();g.arc(m[0],m[1],8,0,7);g.fill();g.fillStyle='#fff';g.font='bold 10px system-ui';g.fillText('R',m[0]-3,m[1]+4);});
+    g.fillStyle=l.planted?col:'#0c0c0f';g.strokeStyle=col;g.lineWidth=2.5;g.beginPath();g.arc(f[0],f[1],l.planted?7:5,0,7);g.fill();g.stroke();
+    g.fillStyle=col;g.font='bold 12px system-ui';g.fillText(l.name,h[0]-8,h[1]-10);});
+  /* HUD */
+  g.fillStyle='#e9e9ec';g.font='12px ui-monospace,Consolas,monospace';
+  const lines=[`speed ${V.speed_cm_s.toFixed(1)} cm/s   yaw ${V.yaw_rate.toFixed(1)} deg/s   heading ${V.heading.toFixed(0)}`,
+    `gait step ${V.tick}/${V.gait_steps}   blend ${V.walk_blend.toFixed(2)}   stand ${V.ramp.toFixed(2)}`,
+    `support margin ${V.margin_cm<-50?'n/a (fewer than 3 feet down)':V.margin_cm.toFixed(1)+' cm'}   roll ${V.roll.toFixed(1)}  pitch ${V.pitch.toFixed(1)}`];
+  lines.forEach((t,i)=>g.fillText(t,10,18+i*16));
+}
+
+/* ---------------- map ---------------- */
+function drawMap(){
+  const c=$('map'),g=c.getContext('2d'),W=c.width,H=c.height;g.fillStyle='#0c0c0f';g.fillRect(0,0,W,H);
+  if(!V)return;
+  let minx=V.x,maxx=V.x,miny=V.y,maxy=V.y;
+  V.trail.forEach(t=>{minx=Math.min(minx,t[0]);maxx=Math.max(maxx,t[0]);miny=Math.min(miny,t[1]);maxy=Math.max(maxy,t[1]);});
+  V.obstacles.forEach(o=>{minx=Math.min(minx,o.x-o.w);maxx=Math.max(maxx,o.x+o.w);miny=Math.min(miny,o.y-o.d);maxy=Math.max(maxy,o.y+o.d);});
+  (V.waypoints||[]).forEach(w=>{minx=Math.min(minx,w[0]);maxx=Math.max(maxx,w[0]);miny=Math.min(miny,w[1]);maxy=Math.max(maxy,w[1]);});
+  const span=Math.max(5,maxx-minx+2,(maxy-miny+2)*W/H), s=Math.min(W/span,H/(span*H/W)), ppm=Math.max(20,Math.min(160,s));
+  const cx=(minx+maxx)/2,cy=(miny+maxy)/2;
+  const X=x=>W/2+(x-cx)*ppm,Y=y=>H/2-(y-cy)*ppm;
+  g.lineWidth=1;g.font='11px system-ui';
+  const x0=Math.floor(cx-W/2/ppm),x1=Math.ceil(cx+W/2/ppm),y0=Math.floor(cy-H/2/ppm),y1=Math.ceil(cy+H/2/ppm);
+  for(let x=x0;x<=x1;x++){g.strokeStyle=x===0?'#33333d':'#17171d';g.beginPath();g.moveTo(X(x),0);g.lineTo(X(x),H);g.stroke();if(x%2===0){g.fillStyle='#55555e';g.fillText(x+' m',X(x)+2,H-3);}}
+  for(let y=y0;y<=y1;y++){g.strokeStyle=y===0?'#33333d':'#17171d';g.beginPath();g.moveTo(0,Y(y));g.lineTo(W,Y(y));g.stroke();}
+  g.strokeStyle='#4aa3ff';g.lineWidth=2;g.beginPath();V.trail.forEach((t,i)=>i?g.lineTo(X(t[0]),Y(t[1])):g.moveTo(X(t[0]),Y(t[1])));g.stroke();
+  V.prints.forEach(p=>{g.fillStyle=LEGC[NAMES.indexOf(p[0])]+'88';g.beginPath();g.arc(X(p[1]),Y(p[2]),2.5,0,7);g.fill();});
+  V.obstacles.forEach(o=>{g.fillStyle='#8a4632';g.strokeStyle='#d98a6a';g.fillRect(X(o.x-o.w/2),Y(o.y+o.d/2),o.w*ppm,o.d*ppm);g.strokeRect(X(o.x-o.w/2),Y(o.y+o.d/2),o.w*ppm,o.d*ppm);});
+  (V.waypoints||[]).forEach((w,i)=>{g.fillStyle=i<V.wp_index?'#4ade80':'#f0a020';g.beginPath();g.arc(X(w[0]),Y(w[1]),6,0,7);g.fill();g.fillStyle='#000';g.font='bold 10px system-ui';g.fillText(i+1,X(w[0])-3,Y(w[1])+3);});
+  /* ToF cone */
+  const hd=V.heading*Math.PI/180;
+  g.fillStyle='#f0a02022';g.strokeStyle='#f0a02088';g.beginPath();g.moveTo(X(V.x),Y(V.y));
+  for(let a=-35;a<=35;a+=5){const t=hd+a*Math.PI/180;g.lineTo(X(V.x+2*Math.sin(t)),Y(V.y+2*Math.cos(t)));}g.closePath();g.fill();g.stroke();
+  /* robot */
+  g.save();g.translate(X(V.x),Y(V.y));g.rotate(hd);const L=V.body_len/100*ppm/2,Wd=V.body_wid/100*ppm/2;
+  g.fillStyle='#3a3a45';g.strokeStyle='#9a9aa8';g.lineWidth=2;g.beginPath();g.rect(-Wd,-L,Wd*2,L*2);g.fill();g.stroke();
+  g.fillStyle='#e01020';g.beginPath();g.moveTo(-Wd,-L);g.lineTo(Wd,-L);g.lineTo(0,-L-10);g.closePath();g.fill();
+  V.legs.forEach((l,i)=>{const sx=(i===0||i===3)?-1:1,sy=(i<2)?-1:1;g.fillStyle=l.planted?LEGC[i]:'#0c0c0f';g.strokeStyle=LEGC[i];g.beginPath();g.arc(sx*(Wd+5),sy*L*0.8,5,0,7);g.fill();g.stroke();});
+  g.restore();
+  const arrow=(deg,col)=>{const t=deg*Math.PI/180;g.strokeStyle=col;g.lineWidth=2.5;g.beginPath();g.moveTo(X(V.x),Y(V.y));g.lineTo(X(V.x)+Math.sin(t)*70,Y(V.y)-Math.cos(t)*70);g.stroke();};
+  arrow(V.heading,'#4ade80');arrow(V.compass,'#ff3b30');
+  $('mapNote').textContent=`pos ${V.x.toFixed(2)}, ${V.y.toFixed(2)} m`;
+}
+
+/* ---------------- ToF depth image ---------------- */
+function depthRGB(cm){if(cm<=0)return [0,0,0];const f=Math.min(1,cm/200),st=[[1,0,0],[1,.6,0],[.1,.8,.2],[.1,.4,1],[.6,.2,.9]];const p=f*4,i=Math.min(3,Math.floor(p)),u=p-i,a=st[i],b=st[i+1];return [0,1,2].map(k=>Math.round(255*(a[k]+(b[k]-a[k])*u)));}
+const tofOff=document.createElement('canvas');tofOff.width=80;tofOff.height=60;
+async function pollTof(){
+  try{const d=await getj('/sim/tof'),c=$('tof'),g=c.getContext('2d');
+    if(!d.cm){g.fillStyle='#000';g.fillRect(0,0,c.width,c.height);g.fillStyle='#ff3b30';g.font='14px system-ui';g.fillText('ToF camera offline',90,120);$('tofNote').textContent='offline';}
+    else{const og=tofOff.getContext('2d'),img=og.createImageData(80,60);let mn=1e9;
+      for(let i=0;i<4800;i++){const v=d.cm[i],rgb=depthRGB(v);img.data[i*4]=rgb[0];img.data[i*4+1]=rgb[1];img.data[i*4+2]=rgb[2];img.data[i*4+3]=255;if(v>0&&v<mn)mn=v;}
+      og.putImageData(img,0,0);g.imageSmoothingEnabled=false;g.drawImage(tofOff,0,0,c.width,c.height);
+      /* centre column range */
+      let near=1e9;for(let r=20;r<45;r++)for(let col=34;col<46;col++){const v=d.cm[r*80+col];if(v>0&&v<near)near=v;}
+      $('tofNote').textContent=near<1e9?`centre ${near} cm, nearest ${mn} cm`:'no return in the centre';}
+  }catch(e){}
+  setTimeout(pollTof,250);
+}
+
+/* ---------------- tables and chips ---------------- */
+function chip(t,cls){return `<span class="chip ${cls||''}">${t}</span>`;}
+function bar(v,mn,mx,col,mid){const f=(v-mn)/(mx-mn);const l=mid?Math.min(f,.5)*100:0,w=mid?Math.abs(f-.5)*100:Math.max(0,Math.min(1,f))*100;const left=mid?Math.min(f,.5)*100:0;return `<span class="bar ${mid?'mid':''}"><i style="left:${left}%;width:${w}%;background:${col}"></i></span>`;}
+let tableBuilt=false;
+function buildJointTable(){
+  let h='<tr><th>Leg / joint</th><th>target</th><th>encoder</th><th>physical</th><th>duty</th><th>current</th><th>reverse flag</th><th>hw needs</th><th></th></tr>';
+  for(let l=0;l<4;l++){h+=`<tr class="legrow"><td colspan="9" style="color:${LEGC[l]}">${NAMES[l]} <span id="ls${l}" class="small"></span></td></tr>`;
+    for(let j=0;j<3;j++){const id=`${l}_${j}`;
+      h+=`<tr id="r${id}"><td>${JN[j]}</td><td id="t${id}"></td><td id="e${id}"></td><td id="p${id}"></td><td id="d${id}"></td><td id="a${id}"></td>
+      <td><label class="flag"><input type="checkbox" id="f${id}" data-l="${l}" data-j="${j}"> reverse</label></td>
+      <td><label class="flag"><input type="checkbox" id="m${id}" data-l="${l}" data-j="${j}"> hw</label></td><td id="w${id}"></td></tr>`;}}
+  $('joints').innerHTML=h;
+  document.querySelectorAll('#joints input').forEach(inp=>inp.onchange=e=>{const t=e.target;post('/sim/flag',{leg:t.dataset.l,joint:t.dataset.j,rev:t.checked?1:0,mount:t.id[0]==='m'?1:0});});
+  tableBuilt=true;
+}
+function updateTable(){
+  if(!tableBuilt)buildJointTable();
+  V.legs.forEach((l,li)=>{
+    $('ls'+li).textContent=(l.link_down?' link down':l.aborted?' ABORTED':!l.homed?' not homed':l.swing?' swing':l.planted?' planted':' in air');
+    l.joints.forEach((j,ji)=>{const id=li+'_'+ji;
+      $('t'+id).textContent=j.target.toFixed(1);$('e'+id).textContent=j.angle.toFixed(1);$('p'+id).textContent=j.phys.toFixed(1);
+      $('d'+id).innerHTML=bar(j.duty,-1,1,j.sat_s>0.3?'#ff3b30':'#4aa3ff',true)+` ${(j.duty*100).toFixed(0)}%`;
+      const col=j.amps>8?'#ff3b30':j.amps>5?'#f0a020':'#4ade80';
+      $('a'+id).innerHTML=bar(j.amps,0,9.2,col,false)+` ${j.amps.toFixed(1)} A`;
+      const f=$('f'+id),m=$('m'+id);if(document.activeElement!==f)f.checked=j.rev;if(document.activeElement!==m)m.checked=j.mount;
+      $('r'+id).className=j.wrong?'wrong':'';
+      $('w'+id).innerHTML=j.jammed?'<span class="warn">JAMMED</span>':j.wrong?'<span class="warn">flag wrong: moves opposite</span>':(j.sat_s>0.3?'<span class="warn">stall '+j.sat_s.toFixed(1)+' s</span>':'<span class="ok">ok</span>');
+    });});
+}
+function updateChips(){
+  const hc=(ok)=>ok?'good':'bad';
+  $('chips').innerHTML=[
+    chip(V.walking?'WALKING':V.standing?'STANDING':'IDLE',V.walking?'good':''),
+    chip(`pack ${V.vbat.toFixed(2)} V (${(V.soc*100).toFixed(0)}%)`,V.vbat<9.9?'bad':V.vbat<10.5?'amber':'good'),
+    chip(`${V.pack_a.toFixed(1)} A`),
+    chip(`5V rail ${V.rail_v.toFixed(2)} V ${V.rail_a.toFixed(2)} A`),
+    chip(V.gps.fix?`GPS fix ${V.gps.sats} sats HDOP ${V.gps.hdop}`:`GPS no fix (${V.gps.sats} sats)`,V.gps.fix?'good':'amber'),
+    chip(`compass ${V.compass.toFixed(0)}\u00b0`),
+    chip(`CPU ${V.cpu_c.toFixed(0)} \u00b0C`,V.cpu_c>80?'bad':V.cpu_c>70?'amber':''),
+    chip(`avoid ${V.avoid.state}${V.avoid.enabled?` ${V.avoid.steer>=0?'+':''}${V.avoid.steer}\u00b0 x${(V.avoid.stride/100).toFixed(2)}`:''}`,V.avoid.state==='blocked'?'bad':V.avoid.state==='avoiding'?'amber':''),
+    chip(`terrain ${V.terrain.state}${V.terrain.enabled?` x${(V.terrain.stride/100).toFixed(2)}`:''}`,V.terrain.state==='blocked'?'bad':V.terrain.state==='slowed'||V.terrain.state==='caution'?'amber':''),
+    chip(`x${V.speed_mult} sim speed`)].join('');
+  $('health').innerHTML=Object.entries(V.health).map(([k,v])=>chip(k,v?'good':'bad')).join('');
+  $('tClock').textContent='sim time '+V.t.toFixed(1)+' s';
+  $('bAvoid').className=V.avoid.enabled?'on':'';$('bTerrain').className=V.terrain.enabled?'on':'';$('bHold').className=V.manual_hold?'on':'';
+  if($('speed').value!=String(V.speed_mult)&&document.activeElement!==$('speed'))$('speed').value=String(V.speed_mult);
+  const ban=$('banner'),wrong=V.legs.some(l=>l.joints.some(j=>j.wrong));
+  let msg='';
+  if(V.unstable)msg='UNSTABLE: the body is outside the support polygon, so the robot cannot walk. '+(wrong?'A reverse flag is wrong on a joint marked R.':'');
+  else if(wrong)msg='Reverse flag does not match the hardware on a joint marked R: it will move opposite to the command.';
+  ban.style.display=msg?'block':'none';ban.textContent=msg;
+  $('log').innerHTML=V.events.length?V.events.map(e=>`<div>${e.leg} ${e.kind}${e.joint?' ('+e.joint+')':''}</div>`).join(''):'<div>No events.</div>';
+}
+
+/* ---------------- scopes ---------------- */
+function plot(cv,series,opt){
+  const c=$(cv),g=c.getContext('2d'),W=c.width,H=c.height;g.fillStyle='#0c0c0f';g.fillRect(0,0,W,H);
+  g.strokeStyle='#1b1b22';g.lineWidth=1;for(let i=1;i<4;i++){g.beginPath();g.moveTo(0,H*i/4);g.lineTo(W,H*i/4);g.stroke();}
+  for(const s of series){const [data,col,lo,hi]=s;g.strokeStyle=col;g.lineWidth=1.6;g.beginPath();let first=true;
+    data.forEach((v,i)=>{if(v===null||v===undefined||!isFinite(v)){first=true;return;}const x=i/(data.length-1||1)*W,y=H-(Math.max(lo,Math.min(hi,v))-lo)/(hi-lo)*H;first?g.moveTo(x,y):g.lineTo(x,y);first=false;});g.stroke();}
+  g.fillStyle='#55555e';g.font='11px system-ui';if(opt&&opt.labels)opt.labels.forEach((t,i)=>g.fillText(t,4,12+i*12));
+}
+function wrap(d){return ((d+540)%360)-180;}
+function updateScopes(){
+  if(!SC.length)return;const l=+$('selLeg').value,j=+$('selJoint').value;
+  const tg=SC.map(s=>s.sp[l][j]),ps=SC.map(s=>s.pos[l][j]);
+  const lo=Math.min(...tg,...ps)-5,hi=Math.max(...tg,...ps)+5;
+  plot('scPid',[[tg,'#fff',lo,hi],[ps,'#4ade80',lo,hi],[SC.map(s=>lo+(s.duty[l][j]*0.5+0.5)*(hi-lo)),'#ff3b3099',lo,hi]],{labels:[`${NAMES[l]} ${JN[j]}   range ${lo.toFixed(0)} to ${hi.toFixed(0)} deg`]});
+  const cs=[];for(let a=0;a<4;a++)for(let b=0;b<3;b++)cs.push([SC.map(s=>s.amps[a][b]),LEGC[a]+(b===2?'':'aa'),0,10]);
+  cs.push([SC.map(s=>s.pack_a),'#8b8b95',0,40]);
+  plot('scCur',cs,{labels:['0 to 10 A per joint (knee solid, roll and pitch faded)']});
+  $('curNote').textContent=`peak now ${Math.max(...SC[SC.length-1].amps.flat()).toFixed(1)} A, pack ${SC[SC.length-1].pack_a.toFixed(1)} A`;
+  plot('scMisc',[[SC.map(s=>s.vbat),'#22d3ee',9,13],[SC.map(s=>s.roll),'#fff',-12,12],[SC.map(s=>s.pitch),'#4ade80',-12,12],
+    [SC.map(s=>wrap(s.compass-s.heading_true)),'#ff3b30',-90,90],[SC.map(s=>s.tof_cm),'#f0a020',0,300]]);
+}
+async function pollScope(){try{const d=await getj('/sim/scope?n=320');SC=d.samples;updateScopes();}catch(e){} setTimeout(pollScope,300);}
+$('selLeg').onchange=updateScopes;$('selJoint').onchange=updateScopes;
+
+/* ---------------- faults ---------------- */
+async function pollFaults(){
+  try{const d=await getj('/sim/faults');faultsAll=d.all;faultsOn=d.active;
+    const box=$('faults');
+    if(box.dataset.n!=Object.keys(faultsAll).length){box.dataset.n=Object.keys(faultsAll).length;
+      box.innerHTML=Object.entries(faultsAll).map(([k,v])=>`<button id="f_${k}" title="${v}">${k}</button>`).join('');
+      box.querySelectorAll('button').forEach(b=>b.onclick=()=>post('/sim/fault',{name:b.id.slice(2),on:faultsOn[b.id.slice(2)]?0:1}));}
+    for(const k in faultsAll){const b=$('f_'+k);if(b)b.className=faultsOn[k]?'on':'';}
+  }catch(e){}
+  setTimeout(pollFaults,700);
+}
+
+/* ---------------- main loop ---------------- */
+$('legLegend').innerHTML=NAMES.map((n,i)=>`<span style="--c:${LEGC[i]}">${n}</span>`).join('')+'<span style="--c:#ff3b30">R = reverse flag does not match hardware</span><span style="--c:#4ade80">filled foot = planted</span>';
+async function pollViz(){
+  try{V=await getj('/sim/viz');connected=true;$('conn').textContent='connected';$('conn').className='chip good';
+    updateChips();updateTable();}
+  catch(e){connected=false;$('conn').textContent='disconnected';$('conn').className='chip bad';}
+  setTimeout(pollViz,100);
+}
+function frame(){drawView();drawMap();requestAnimationFrame(frame);}
+pollViz();pollTof();pollScope();pollFaults();requestAnimationFrame(frame);
+</script>
+</body>
+</html>
