@@ -488,6 +488,7 @@ class TestPi5MainContract(unittest.TestCase):
                          for l in LEG_ORDER]
             self.assertEqual(len(leg_codes), 4)
             self.assertIsInstance(tdec.overriding, bool)
+            self.assertTrue(5.0 <= tdec.swing_height_cm <= 6.0)   # what pi5_main reads
             self.assertTrue(f"{tdec.state}: {tdec.reason} -> stride x{tdec.stride_scale:.2f}")
             pose = terrain.odometry.pose()
             terrain_log.write(tdec, {
@@ -566,6 +567,146 @@ class TestClosedLoop(unittest.TestCase):
         sim = T.WalkSim(T.HeightField().add_rubble(-100, 100, 60, 400, 1.0)).run(50.0)
         self.assertGreater(sim.true.pose(sim.clock.t).y, 80.0)
         self.assertNotEqual(sim.decisions[-1].state, T.TerrainState.BLOCKED)
+
+
+class TestAdaptiveSwing(unittest.TestCase):
+    """Swing height rises (never above MAX_SWING_HEIGHT_CM) when a front foot's
+    swing path is blocked at the normal 5 cm, instead of shortening the stride."""
+
+    def ridge_checks(self, ridge_cm):
+        """_check_stride at full stride over ground with a thin ridge across the
+        front feet's swing path (the touchdown itself is level, so SAFE)."""
+        g = T.TerrainGuard(camera=object(), logger=lambda msg: None)
+        fill_map(g.map, lambda x, y: np.where(np.abs(y - 33.0) < 2.0, ridge_cm, 0.0))
+        pose = T.BodyPose()
+        refs = {l: 0.0 for l in T.LEG_ORDER}
+        return g._check_stride(pose, 1.0, 0.0, refs)
+
+    def test_swing_clear_takes_the_apex(self):
+        m = T.ElevationMap()
+        fill_map(m, lambda x, y: np.where(np.abs(y - 45) < 2, 4.0, 0.0))
+        ev = T.FootholdEvaluator(m)
+        a, b = np.array([0.0, 40.0]), np.array([0.0, 50.0])
+        self.assertFalse(ev.swing_clear(a, b))                      # 5 cm apex: 3.5 cm
+        self.assertFalse(ev.swing_clear(a, b, swing_cm=5.0))        # same as the default
+        self.assertTrue(ev.swing_clear(a, b, swing_cm=6.0))         # 6 cm apex: 4.5 cm
+
+    def test_ladder_is_capped_at_the_knee_limit(self):
+        self.assertEqual(T.SWING_LADDER[0], T.SWING_HEIGHT_CM)
+        self.assertEqual(T.SWING_LADDER[-1], T.MAX_SWING_HEIGHT_CM)
+        self.assertLessEqual(T.MAX_SWING_HEIGHT_CM, 6.0)
+        self.assertEqual(list(T.SWING_LADDER), sorted(T.SWING_LADDER))
+
+    def test_flat_ground_asks_for_nothing_extra(self):
+        legs = self.ridge_checks(0.0)
+        for r in legs.values():
+            self.assertEqual(r.status, T.Foothold.SAFE)
+            self.assertEqual(r.swing_cm, T.SWING_HEIGHT_CM)
+
+    def test_low_ridge_raises_the_swing_instead_of_blocking(self):
+        legs = self.ridge_checks(4.0)
+        for leg in T.FRONT_LEGS:
+            self.assertEqual(legs[leg].status, T.Foothold.SAFE, legs[leg])
+            self.assertGreater(legs[leg].swing_cm, T.SWING_HEIGHT_CM)
+            self.assertLessEqual(legs[leg].swing_cm, T.MAX_SWING_HEIGHT_CM)
+
+    def test_ridge_above_the_cap_is_still_swing_blocked(self):
+        # 6 cm apex clears 4.5 cm: a 5 cm ridge is beyond what the knee allows.
+        for leg in T.FRONT_LEGS:
+            self.assertEqual(self.ridge_checks(5.0)[leg].status, T.Foothold.SWING_BLOCKED)
+
+    def test_ridge_the_old_gait_blocked_is_now_clear(self):
+        # 4 cm: blocked at the 5 cm swing (3.5 cm clearance) before this change.
+        g = T.TerrainGuard(camera=object(), logger=lambda msg: None)
+        fill_map(g.map, lambda x, y: np.where(np.abs(y - 33.0) < 2.0, 4.0, 0.0))
+        pose = T.BodyPose()
+        lift = pose.to_odom(np.array([-26.5, 28.75]))
+        touch = pose.to_odom(np.array([-26.5, 38.75]))
+        self.assertFalse(g.evaluator.swing_clear(lift, touch, 0.0))
+        self.assertEqual(g._swing_needed(lift, touch, 0.0), 5.5)
+
+    def guard_with_swing(self, swing_cm):
+        g = T.TerrainGuard(camera=object(), logger=lambda msg: None)
+        checks = {}
+        for s in T.STRIDE_CANDIDATES:
+            checks[s] = {l: T.FootholdResult(T.Foothold.SAFE, swing_cm=swing_cm)
+                         for l in T.LEG_ORDER}
+        g._checks = checks
+        g._checks_yaw = 0.0
+        return g
+
+    def test_plan_reports_the_swing_and_holds_it_for_the_rear_feet(self):
+        g = self.guard_with_swing(6.0)
+        g._last_fuse_t = 0.0
+        d = g.plan(0.0)
+        self.assertEqual(d.swing_height_cm, 6.0)
+        self.assertEqual(d.stride_scale, 1.0)           # raised swing, not a shorter stride
+        # The hazard leaves the front feet's view: the swing stays up while the
+        # body has not walked on...
+        g._checks = self.guard_with_swing(T.SWING_HEIGHT_CM)._checks
+        g.set_motion(10.0, 0.0, now=0.0)
+        g._last_fuse_t = 1.0
+        self.assertEqual(g.plan(1.0).swing_height_cm, 6.0)
+        # ...and comes down once it has walked SWING_HOLD_CM (5.3 cm/s).
+        g._last_fuse_t = 10.0
+        self.assertEqual(g.plan(10.0).swing_height_cm, 6.0)     # ~48 cm
+        g._last_fuse_t = 25.0
+        self.assertEqual(g.plan(25.0).swing_height_cm, T.SWING_HEIGHT_CM)   # ~127 cm
+
+    def test_swing_never_exceeds_the_cap(self):
+        g = self.guard_with_swing(9.0)                  # a bogus check
+        g._last_fuse_t = 0.0
+        self.assertEqual(g.plan(0.0).swing_height_cm, T.MAX_SWING_HEIGHT_CM)
+
+    def test_no_frames_means_the_plain_gait(self):
+        g = self.guard_with_swing(6.0)
+        g._last_fuse_t = 0.0
+        self.assertEqual(g.plan(0.0).swing_height_cm, 6.0)
+        d = g.plan(10.0)                                 # frames went stale
+        self.assertEqual(d.state, T.TerrainState.OFF)
+        self.assertEqual(d.swing_height_cm, T.SWING_HEIGHT_CM)
+        g._last_fuse_t = 10.0
+        self.assertEqual(g.plan(10.0).swing_height_cm, 6.0)     # live again, new hazard
+
+    def test_reset_forgets_the_swing(self):
+        g = self.guard_with_swing(6.0)
+        g._last_fuse_t = 0.0
+        g.plan(0.0)
+        g.reset()
+        self.assertEqual(g._swing_out, T.SWING_HEIGHT_CM)
+
+    def test_log_row_has_the_swing(self):
+        g = self.guard_with_swing(5.5)
+        g._last_fuse_t = 0.0
+        self.assertEqual(g.plan(0.0).as_row()["swing_cm"], 5.5)
+
+    def test_knee_rate_at_the_cap_stays_in_the_walking_envelope(self):
+        # The reason for the cap: the 188:1 knee free speed is 180 deg/s, i.e.
+        # 16.2 deg per 90 ms tick. At the cap the worst walking case (turning,
+        # +-2 cm levelling offsets, 4 cm body shift) must stay under 80%.
+        from inverse_kinematics.ik_and_gait import (
+            InverseKinematics, GaitIK, body_twist_xy_path, body_shift_profile,
+            apply_body_shift, phase_offsets, LEG_SIGN_X, LEG_SIGN_Y, GAIT_STEPS,
+            SWING_STEPS, LEG_ORDER)
+        eng = InverseKinematics({'a': 9.65, 'b': 26.84, 'c': 24.37})
+        offs = phase_offsets(GAIT_STEPS, SWING_STEPS)
+        worst = 0.0
+        for fwd, yaw, shift, dz in ((10.0, 0.0, 2.0, (0, 0, 0, 0)),
+                                    (10.0, 0.0, 2.0, (4, -4, 4, -4)),
+                                    (5.0, -10.0, 4.0, (0, 0, 0, 0)),
+                                    (5.0, 10.0, 4.0, (2, -2, 2, -2))):
+            xy = {l: body_twist_xy_path(
+                HIP_POSITIONS[l], LEG_SIGN_X[l], LEG_SIGN_Y[l], num_steps=GAIT_STEPS,
+                swing_fraction=SWING_STEPS / GAIT_STEPS, fwd_cm=fwd,
+                yaw_rad=math.radians(yaw), center_height_z=36.0 + dz[l],
+                swing_height=T.MAX_SWING_HEIGHT_CM, stance_push=0.0) for l in LEG_ORDER}
+            sw = [i for i, s in enumerate(xy[LEG_FL]) if s[3]]
+            sh = body_shift_profile(sw, offs, GAIT_STEPS, shift)
+            for l in LEG_ORDER:
+                a = GaitIK(eng, apply_body_shift(xy[l], l, offs, sh, GAIT_STEPS)).get_gait_ik()
+                for i in range(len(a)):
+                    worst = max(worst, abs(a[(i + 1) % len(a)][2] - a[i][2]))
+        self.assertLess(worst / 16.2, 0.80)
 
 
 if __name__ == "__main__":

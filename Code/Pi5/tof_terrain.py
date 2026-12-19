@@ -159,6 +159,24 @@ EDGE_FRACTION = 0.25            # part of the patch off-level = foot on an edge
 MAX_SLOPE_DEG = 20.0
 MAX_ROUGHNESS_CM = 2.0          # residual std after a plane fit
 SWING_MARGIN_CM = 1.5           # toe clearance kept under the swing apex
+# Adaptive swing height. When something in a front foot's swing path is taller
+# than the toe clears at SWING_HEIGHT_CM, the check may ask for a higher swing
+# instead of shortening the stride. The ceiling is the KNEE, not the geometry:
+# the 188:1 knee motor runs at ~59% of its free speed at a 5 cm swing and the
+# demand grows ~10 points per cm (70% at 6, 80% at 7, 91% at 8, over 100% from
+# 9 cm). 6 cm is the most that keeps the worst case in the walking envelope
+# (turning, +-4 cm levelling offsets, 4 cm body shift) at 79%, the same bound
+# pi5_main already accepts for turns. pi5_main clamps to its own
+# SWING_HEIGHT_MAX as a second line. Do NOT raise this without re-measuring
+# knee rate and motor current on the robot.
+MAX_SWING_HEIGHT_CM = 6.0
+SWING_HEIGHT_STEP_CM = 0.5
+SWING_LADDER = tuple(SWING_HEIGHT_CM + SWING_HEIGHT_STEP_CM * i for i in range(
+    int(round((MAX_SWING_HEIGHT_CM - SWING_HEIGHT_CM) / SWING_HEIGHT_STEP_CM)) + 1))
+# Once raised, the swing stays up until the body has walked this far: the rear
+# feet cross the ground the front feet saw, a hip spacing (67.5 cm) later, and
+# the check only looks at the front feet.
+SWING_HOLD_CM = 80.0
 MIN_PATCH_CELLS = 6
 
 # --- Planner ----------------------------------------------------------------
@@ -636,10 +654,15 @@ class Foothold:
 
 
 class FootholdResult:
-    __slots__ = ("status", "xy", "median_cm", "coverage", "slope_deg", "rough_cm")
+    # swing_cm: the lowest swing height on SWING_LADDER whose apex clears this
+    # touchdown's swing path (SWING_HEIGHT_CM when nothing needs more).
+    __slots__ = ("status", "xy", "median_cm", "coverage", "slope_deg", "rough_cm",
+                 "swing_cm")
 
     def __init__(self, status, xy=(0.0, 0.0), median_cm=float("nan"),
-                 coverage=0.0, slope_deg=float("nan"), rough_cm=float("nan")):
+                 coverage=0.0, slope_deg=float("nan"), rough_cm=float("nan"),
+                 swing_cm=SWING_HEIGHT_CM):
+        self.swing_cm = swing_cm
         self.status = status
         self.xy = (float(xy[0]), float(xy[1]))
         self.median_cm = median_cm
@@ -710,16 +733,18 @@ class FootholdEvaluator:
             result.status = Foothold.ROUGH
         return result
 
-    def swing_clear(self, start_xy, end_xy, ref_z=0.0):
+    def swing_clear(self, start_xy, end_xy, ref_z=0.0, swing_cm=None):
         """True if nothing mapped along the swing is taller than the toe
-        clears above ref_z (the ground the foot lifts from). Unmapped cells
-        are not counted against it."""
+        clears above ref_z (the ground the foot lifts from) at a swing apex of
+        swing_cm (default SWING_HEIGHT_CM). Unmapped cells are not counted
+        against it."""
         start = np.asarray(start_xy, dtype=np.float64)
         end = np.asarray(end_xy, dtype=np.float64)
         n = max(2, int(np.linalg.norm(end - start) / self.emap.cell) + 1)
         line = start + np.linspace(0.0, 1.0, n)[:, None] * (end - start)
         h = self.emap.sample(line[:, None, :] + self._foot[None, :, :])
-        limit = ref_z + SWING_HEIGHT_CM - SWING_MARGIN_CM
+        apex = SWING_HEIGHT_CM if swing_cm is None else swing_cm
+        limit = ref_z + apex - SWING_MARGIN_CM
         return not np.any(h[np.isfinite(h)] > limit)
 
     @staticmethod
@@ -758,13 +783,18 @@ class TerrainDecision:
     turn_ok       -- False only when BLOCKED and even turning in place (stride
                      0 at the requested yaw) would put a foot somewhere unsafe:
                      the controller must then march in place straight.
+    swing_height_cm -- swing apex the gait should use: SWING_HEIGHT_CM unless a
+                     front foot's swing path needs more, never above
+                     MAX_SWING_HEIGHT_CM. Unlike stride_scale it is not a cap;
+                     the controller uses it as given (and clamps it).
     """
 
     __slots__ = ("stride_scale", "state", "reason", "legs", "blocked_side",
-                 "fresh", "t", "turn_ok")
+                 "fresh", "t", "turn_ok", "swing_height_cm")
 
     def __init__(self, stride_scale, state, reason, legs=None, blocked_side=None,
-                 fresh=True, t=0.0, turn_ok=True):
+                 fresh=True, t=0.0, turn_ok=True, swing_height_cm=SWING_HEIGHT_CM):
+        self.swing_height_cm = float(swing_height_cm)
         self.stride_scale = float(stride_scale)
         self.state = state
         self.reason = reason
@@ -783,6 +813,7 @@ class TerrainDecision:
         """Flat dict for a CSV trial log."""
         row = {"t": round(self.t, 3), "state": self.state,
                "stride_scale": self.stride_scale, "turn_ok": int(self.turn_ok),
+               "swing_cm": self.swing_height_cm,
                "reason": self.reason, "blocked_side": self.blocked_side or ""}
         # Every leg always gets columns, so a CSV header taken from an OFF row
         # (no legs) still fits the rows after it.
@@ -831,6 +862,8 @@ class TerrainGuard:
         self._latest_frame_mono = -math.inf   # time.monotonic() it arrived, for frame_age()
         self._out_scale = 1.0
         self._last_drop_t = -math.inf
+        self._swing_out = SWING_HEIGHT_CM   # swing height being asked for
+        self._swing_hold_pose = None        # (x, y) where it was last needed
         self._checks = None             # {stride: {leg: FootholdResult}}
         self._checks_yaw = 0.0          # yaw (deg/cycle) _checks were made for
         self._plan_yaw = 0.0            # yaw plan() was last asked about
@@ -921,6 +954,8 @@ class TerrainGuard:
             self.map.version += 1
             self.ground_z = 0.0
             self.odometry.reset(now)
+            self._swing_out = SWING_HEIGHT_CM
+            self._swing_hold_pose = None
 
     # -- frames -----------------------------------------------------------------
 
@@ -967,12 +1002,15 @@ class TerrainGuard:
         now = time.monotonic() if now is None else now
         yaw_deg = float(yaw_deg)
         if self.camera is None:
+            self._swing_out, self._swing_hold_pose = SWING_HEIGHT_CM, None
             return TerrainDecision(1.0, TerrainState.OFF, "no camera", fresh=False, t=now)
         with self._lock:
             self._plan_yaw = yaw_deg
             checks, checks_yaw = self._checks, self._checks_yaw
             last_fuse = self._last_fuse_t
         if checks is None or now - last_fuse > STALE_AFTER_S:
+            # No terrain information: back to the plain gait, like stride 1.0.
+            self._swing_out, self._swing_hold_pose = SWING_HEIGHT_CM, None
             return TerrainDecision(1.0, TerrainState.OFF, "no recent depth frames",
                                    fresh=False, t=now)
 
@@ -989,9 +1027,35 @@ class TerrainGuard:
                 turn_ok = False
                 reason += f"; turning in place unsafe: {self._first_hazard(checks[0.0])}"
         full = checks[STRIDE_CANDIDATES[0]]
+        # The swing that goes with the stride actually being sent (which can
+        # be a held, shorter one than the one just chosen).
+        swing = self._plan_swing(checks.get(scale) or checks[target], now)
+        if swing > SWING_HEIGHT_CM:
+            reason += f"; swing {swing:.1f} cm"
         return TerrainDecision(scale, state, reason, legs=full,
                                blocked_side=self._blocked_side(full), t=now,
-                               turn_ok=turn_ok)
+                               turn_ok=turn_ok, swing_height_cm=swing)
+
+    def _plan_swing(self, legs, now):
+        """Swing apex for this tick. Raising is immediate; lowering waits until
+        the body has walked SWING_HOLD_CM since the swing was last needed, so
+        the rear feet get the same clearance over the same ground. Marching in
+        place does not move the body, so a raised swing stays raised there."""
+        need = SWING_HEIGHT_CM
+        if legs:
+            need = max([SWING_HEIGHT_CM] + [r.swing_cm for r in legs.values()])
+        need = min(need, MAX_SWING_HEIGHT_CM)
+        if need <= SWING_HEIGHT_CM and self._swing_out <= SWING_HEIGHT_CM:
+            self._swing_out, self._swing_hold_pose = SWING_HEIGHT_CM, None
+            return self._swing_out
+        pose = self.odometry.pose(now)
+        here = (pose.x, pose.y)
+        hold = self._swing_hold_pose
+        if need >= self._swing_out or hold is None or \
+                math.hypot(here[0] - hold[0], here[1] - hold[1]) >= SWING_HOLD_CM:
+            self._swing_out = need
+            self._swing_hold_pose = here
+        return self._swing_out
 
     def _check_stride(self, pose, scale, yaw_deg=0.0, refs=None):
         """{leg: FootholdResult} for the next touchdown of every leg at this
@@ -1018,6 +1082,7 @@ class TerrainGuard:
             touch_b = _rotate(hip, half) + np.array([0.0, fwd / 2.0])
             lift_b = _rotate(hip, -half) - np.array([0.0, fwd / 2.0])
             worst = None
+            need = SWING_HEIGHT_CM      # swing this leg's path needs, any sample
             for k in (0.0, 0.5, 1.0):
                 s = k * stretch                     # cycles from now
                 touch = pose.advanced(dist * s, turn * s).to_odom(touch_b)
@@ -1025,12 +1090,26 @@ class TerrainGuard:
                 if r.status == Foothold.SAFE and leg in FRONT_LEGS:
                     # The foot left the ground one swing earlier.
                     lift = pose.advanced(dist * (s - swing), turn * (s - swing)).to_odom(lift_b)
-                    if not self.evaluator.swing_clear(lift, touch, ref):
+                    # Lowest swing on the ladder that clears the path; only when
+                    # even the highest cannot is the touchdown SWING_BLOCKED.
+                    apex = self._swing_needed(lift, touch, ref)
+                    if apex is None:
                         r.status = Foothold.SWING_BLOCKED
+                    else:
+                        r.swing_cm = apex
+                        need = max(need, apex)
                 if worst is None or Foothold.SEVERITY[r.status] > Foothold.SEVERITY[worst.status]:
                     worst = r
+            worst.swing_cm = max(worst.swing_cm, need)
             out[leg] = worst
         return out
+
+    def _swing_needed(self, lift_xy, touch_xy, ref_z):
+        """Lowest SWING_LADDER height that clears the swing path, or None."""
+        for height in SWING_LADDER:
+            if self.evaluator.swing_clear(lift_xy, touch_xy, ref_z, height):
+                return height
+        return None
 
     @staticmethod
     def _choose(checks):

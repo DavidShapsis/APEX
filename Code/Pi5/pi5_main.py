@@ -131,6 +131,20 @@ assert LEG_ORDER == tuple(range(len(LEG_ORDER))), "LEG_ORDER must stay in leg-id
 SWING_FRACTION = SWING_STEPS / GAIT_STEPS
 STAND_HEIGHT = 36.0
 SWING_HEIGHT = 5.0
+# Highest swing the ToF terrain check may raise the gait to (tof_terrain's
+# MAX_SWING_HEIGHT_CM, repeated here so a bad value from there is still
+# bounded). The limit is the knee motor, not the leg geometry: the 188:1 knee
+# peaks at ~59% of its free speed at a 5 cm swing and gains ~10 points per cm,
+# so 6 cm is 70% straight and 79% in the worst walking case (turning, +-4 cm
+# levelling offsets), the bound already accepted for turns below. 7 cm is 90%
+# worst case, 9 cm is over 100% of free speed. Raising this needs a new
+# measurement of knee rate and motor current on the robot first.
+SWING_HEIGHT_MAX = 6.0
+# Whether an enabled terrain check may raise the swing at all. APEX_TERRAIN_SWING=0
+# in .env keeps it to stride changes only (the behavior before this existed).
+TERRAIN_SWING_ENABLED = os.environ.get('APEX_TERRAIN_SWING', '1') != '0'
+# Swing change that justifies a new gait frame (the ladder steps are 0.5 cm).
+SWING_RESEND_CM = 0.25
 
 # Must match Pico/pico_main.py STEP_TICK_MS -- used to time the startup ramp.
 # 90 ms is set by the 188:1 (30 RPM, 180 deg/s) knee motors. With the 26-step
@@ -489,12 +503,14 @@ class PiQuadrupedController(Node):
         self.last_sent_pitch = 0.0
         self.last_sent_roll = 0.0
         self.last_sent_stride_scale = 1.0
+        self.last_sent_swing = SWING_HEIGHT
         self.target_direction = 0
         # The command the control loop would send right now, published every
         # pass whether or not the robot is walking. Go starts from this, not
         # from a gait built at boot (see engage_walking).
         self.cmd_direction = 0
         self.cmd_stride_scale = 1.0
+        self.cmd_swing_height = SWING_HEIGHT
         # (deadline, gait) while Go's ramp is playing. The serial worker starts
         # the cyclic gait at the deadline unless Stop, Stand, a recovery or a
         # reset clears it first.
@@ -584,7 +600,8 @@ class PiQuadrupedController(Node):
         return messages
 
     def build_gait(self, fwd_stride, yaw_deg, roll_tilt=0.0, pitch_tilt=0.0,
-                   height_z=STAND_HEIGHT, body_shift_cm=BODY_SHIFT_CM):
+                   height_z=STAND_HEIGHT, body_shift_cm=BODY_SHIFT_CM,
+                   swing_height=None):
         """Builds a [step][leg_id][roll, pitch, knee, is_swing] matrix for a body
         twist: the robot advances `fwd_stride` cm and yaws `yaw_deg` degrees
         (CCW / turning left positive) per gait cycle.
@@ -609,6 +626,13 @@ class PiQuadrupedController(Node):
         _gait_serial_worker indexes it.
         """
         offsets = phase_offsets(GAIT_STEPS, SWING_STEPS)
+        # swing_height: None (or anything not a finite number) is the normal
+        # SWING_HEIGHT; otherwise it is held between SWING_HEIGHT and
+        # SWING_HEIGHT_MAX, the knee-speed ceiling, whoever asked.
+        if swing_height is None or not math.isfinite(swing_height):
+            swing = SWING_HEIGHT
+        else:
+            swing = max(SWING_HEIGHT, min(SWING_HEIGHT_MAX, float(swing_height)))
         dz = attitude_height_offsets(roll_tilt, pitch_tilt,
                                      gain=ATTITUDE_GAIN, limit_cm=ATTITUDE_LIMIT_CM)
         yaw_rad = math.radians(yaw_deg)
@@ -619,7 +643,7 @@ class PiQuadrupedController(Node):
                 num_steps=GAIT_STEPS, swing_fraction=SWING_FRACTION,
                 fwd_cm=fwd_stride, yaw_rad=yaw_rad,
                 center_height_z=height_z + dz[leg_id],
-                swing_height=SWING_HEIGHT, stance_push=STANCE_PUSH,
+                swing_height=swing, stance_push=STANCE_PUSH,
             )
             for leg_id in LEG_ORDER
         }
@@ -877,7 +901,8 @@ class PiQuadrupedController(Node):
         return {leg_id: gait[offsets[leg_id] % len(gait)][leg_id]
                 for leg_id in LEG_ORDER}
 
-    def gait_for_command(self, direction, stride_scale, roll_tilt=0.0, pitch_tilt=0.0):
+    def gait_for_command(self, direction, stride_scale, roll_tilt=0.0, pitch_tilt=0.0,
+                         swing_height=None):
         """Gait for a turn command and stride scale. The one mapping used both
         by the control loop's re-sends and by Go's first frame, so the two can
         never disagree.
@@ -893,6 +918,10 @@ class PiQuadrupedController(Node):
         scales forward travel only: BLOCKED already sends direction 0 (so yaw
         is 0 anyway), and ESCAPE wants a real spin, not one throttled to a
         third by its low stride_scale.
+
+        swing_height is None (the normal SWING_HEIGHT) unless the ToF terrain
+        check asked for a higher swing to clear something in a foot's path;
+        build_gait bounds it.
         """
         fwd_stride, yaw_deg = self.command_motion(direction, stride_scale)
         # Lean harder into the support tripod as the turn tightens.
@@ -900,7 +929,8 @@ class PiQuadrupedController(Node):
         body_shift_cm = (BODY_SHIFT_CM
                          + (TURN_BODY_SHIFT_CM - BODY_SHIFT_CM) * turn_frac)
         return self.build_gait(fwd_stride, yaw_deg, roll_tilt=roll_tilt,
-                               pitch_tilt=pitch_tilt, body_shift_cm=body_shift_cm)
+                               pitch_tilt=pitch_tilt, body_shift_cm=body_shift_cm,
+                               swing_height=swing_height)
 
     @staticmethod
     def command_motion(direction, stride_scale):
@@ -955,7 +985,8 @@ class PiQuadrupedController(Node):
         with self.serial_lock:
             direction = self.cmd_direction
             stride_scale = self.cmd_stride_scale
-        gait = self.gait_for_command(direction, stride_scale)
+            swing_height = self.cmd_swing_height
+        gait = self.gait_for_command(direction, stride_scale, swing_height=swing_height)
         ramp = self.build_ramp(self.stand_pose, self.gait_entry_pose(gait))
         if not self.send_entire_gait(ramp, cycle=False):
             return False
@@ -963,6 +994,7 @@ class PiQuadrupedController(Node):
             self.walk_pending = (time.monotonic() + (len(ramp) - 1) * STEP_TICK_S + 0.2, gait)
             self.last_sent_direction = direction
             self.last_sent_stride_scale = stride_scale
+            self.last_sent_swing = swing_height
             self.last_sent_roll = 0.0
             self.last_sent_pitch = 0.0
         return True
@@ -2224,6 +2256,7 @@ def main():
                     snap_last_pitch = controller.last_sent_pitch
                     snap_last_roll = controller.last_sent_roll
                     snap_last_stride = controller.last_sent_stride_scale
+                    snap_last_swing = controller.last_sent_swing
                     snap_avoid_enabled = controller.avoid_enabled
                     snap_terrain_enabled = controller.terrain_enabled
                     snap_manual_hold = controller.manual_hold
@@ -2297,6 +2330,9 @@ def main():
                 # slowing/halting it. 0.0 marches in place -- feet still lift
                 # and the body stays IMU-levelled, unlike STOP which cuts torque.
                 stride_scale = 1.0
+                # Swing apex: the normal one unless an ENABLED terrain check
+                # below raises it (never lowers it under SWING_HEIGHT).
+                swing_height = SWING_HEIGHT
                 if snap_mode == RobotMode.AUTONOMOUS and snap_nav_paused:
                     # Paused: hold position, do not advance the route. Same
                     # march-in-place command as mission end.
@@ -2417,6 +2453,11 @@ def main():
                     if snap_terrain_enabled:
                         # min(), never assignment -- see the avoidance note.
                         stride_scale = min(stride_scale, tdec.stride_scale)
+                        if TERRAIN_SWING_ENABLED:
+                            # Clear a low obstacle in a front foot's path by
+                            # lifting higher instead of shortening the stride.
+                            swing_height = max(SWING_HEIGHT, min(
+                                SWING_HEIGHT_MAX, tdec.swing_height_cm))
                         if tdec.state == TerrainState.BLOCKED and not tdec.turn_ok:
                             # BLOCKED and even turning in place would put a
                             # foot somewhere unsafe: march in place straight.
@@ -2470,6 +2511,7 @@ def main():
                 with controller.serial_lock:
                     controller.cmd_direction = chosen_direction
                     controller.cmd_stride_scale = stride_scale
+                    controller.cmd_swing_height = swing_height
 
                 dir_delta = abs(chosen_direction - snap_last_dir) > 5
                 # Compared on the accumulated CORRECTION, not the raw tilt: a
@@ -2481,6 +2523,9 @@ def main():
                 # already pointing the right way -- the heading would not have
                 # changed, so nothing would trigger a resend.
                 stride_delta = abs(stride_scale - snap_last_stride) > 0.05
+                # A higher (or, once past the obstacle, lower again) swing is a
+                # new frame too.
+                swing_delta = abs(swing_height - snap_last_swing) > SWING_RESEND_CM
 
                 # Gated on walking_enabled: home every leg, Stand, then Go from
                 # the web dashboard arms this. Before that the legs simply hold
@@ -2494,7 +2539,8 @@ def main():
                 # stays tripped and the update leaves on the next eligible pass.
                 resend_due = (current_time - last_gait_send) >= MIN_GAIT_RESEND_S
                 if (controller.walking_enabled and resend_due
-                        and (dir_delta or pitch_delta or roll_delta or stride_delta)):
+                        and (dir_delta or pitch_delta or roll_delta or stride_delta
+                             or swing_delta)):
                     _log_every("reflex", f"[IMU Reflex] Levelling. Measured roll {roll_tilt:+.2f}, "
                                          f"pitch {pitch_tilt:+.2f} deg; correction roll "
                                          f"{level_roll:+.2f}, pitch {level_pitch:+.2f} deg")
@@ -2502,7 +2548,8 @@ def main():
                     # Body-twist steering; the mapping lives in gait_for_command.
                     new_angles = controller.gait_for_command(
                         chosen_direction, stride_scale,
-                        roll_tilt=level_roll, pitch_tilt=level_pitch)
+                        roll_tilt=level_roll, pitch_tilt=level_pitch,
+                        swing_height=swing_height)
                     controller.send_entire_gait(new_angles)
                     last_gait_send = current_time
 
@@ -2511,6 +2558,7 @@ def main():
                         controller.last_sent_pitch = level_pitch
                         controller.last_sent_roll = level_roll
                         controller.last_sent_stride_scale = stride_scale
+                        controller.last_sent_swing = swing_height
 
                 if current_time - last_power_check > 1.0:
                     p = sensor_hub.power_snapshot()
