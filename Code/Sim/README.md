@@ -18,7 +18,7 @@ Requirement: `Code/Sim` must sit beside `Code/Pi5` so the simulator can import t
 production gait. Otherwise set the `APEX_IK_DIR` environment variable to the folder
 that holds `ik_and_gait.py`.
 
-Options: `--port N`, `--speed X` (time multiplier), `--selftest` (52 automatic checks).
+Options: `--port N`, `--speed X` (time multiplier), `--selftest` (72 automatic checks).
 
 ## What the page shows
 
@@ -27,6 +27,32 @@ Options: `--port N`, `--speed X` (time multiplier), `--selftest` (52 automatic c
 - **PID scope**, **motor current** (12 joints plus pack), **pack voltage / IMU / compass error / ToF range**.
 - **ToF depth camera** (ray-cast from the boxes and floor), top-down map, status chips, health bits.
 - **Faults:** GPS loss, IMU/compass/power/camera/ToF failure, low battery, knee stall, link loss, hot Pi, and more.
+
+## Rough terrain
+
+Pick a terrain in the header (Rubble, Curb 7 cm, Stairs 3 x 5 cm, Slope 8 degrees) and press
+**Place ahead**. It is laid 1 m in front of the robot along its heading. **Clear terrain** removes it.
+
+- The ground is a height field. The body rests on its planted feet, so it rises, pitches and
+  rolls over the terrain, and the IMU shows the tilt. A swinging foot that meets a ledge higher
+  than it has been lifted is a **stub**: the foot stops, pitch and knee push at stall current,
+  and a leg that keeps stubbing trips STALL and ABORTED like a real jam.
+- The ToF depth image is ray-cast over the terrain. The **ToF ground profile** panel shows what
+  the camera reads (median per 10 cm, plus noise) against the true ground, and the ledge it found.
+- **Terrain assist (ToF)** is the existing terrain check. With it on, the simulated ToF pipeline
+  measures ledge height and distance, slope and roughness, and the gait responds: a higher swing
+  before a ledge (ledge height plus 5 cm, up to 13 cm), a shorter stride on rough ground or
+  slopes, and body leveling from the IMU through `attitude_height_offsets` in `ik_and_gait.py`.
+  It also reports a foothold class per leg (safe, rough, slope, step_up, drop and so on) in the
+  same `/api/state` fields the app already shows. With it off, the gait is blind, so you can
+  compare the two.
+
+Limits: the ToF analysis and the gait response are this simulator's own policy, written to use
+the real gait knobs. They are not copied from the Pi code, so treat the thresholds (4 cm ledge,
+1.2 cm roughness, 5 degree slope) as placeholders to tune against the real camera. The camera is
+modeled 20 cm above the ground under the body and follows only the body pitch. Rear feet use
+footholds remembered from where the front feet looked. On the presets, assist cut stubs on
+rubble, stairs and the curb in testing but walked about 10 to 25 percent slower.
 
 ## Reverse flags
 

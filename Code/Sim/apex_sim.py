@@ -134,8 +134,9 @@ class GaitSource:
         self.offsets = G.phase_offsets(self.n, self.swing_steps)
         self.cache = {}
 
-    def build(self, fwd_stride, yaw_deg):
-        key = (round(fwd_stride, 1), round(yaw_deg, 2))
+    def build(self, fwd_stride, yaw_deg, swing=SWING_HEIGHT, dz4=None):
+        dz4 = tuple(round(v * 2.0) / 2.0 for v in dz4) if dz4 else (0.0, 0.0, 0.0, 0.0)
+        key = (round(fwd_stride, 1), round(yaw_deg, 2), round(swing, 1), dz4)
         if key in self.cache:
             return self.cache[key]
         n = self.n
@@ -146,16 +147,16 @@ class GaitSource:
         ref = G.body_twist_xy_path(G.HIP_POSITIONS[G.LEG_FL], G.LEG_SIGN_X[G.LEG_FL],
                                    G.LEG_SIGN_Y[G.LEG_FL], num_steps=n,
                                    swing_fraction=swing_fraction,
-                                   center_height_z=STAND_HEIGHT, swing_height=SWING_HEIGHT)
+                                   center_height_z=STAND_HEIGHT, swing_height=swing)
         swing_idx = [i for i, s in enumerate(ref) if s[3]]
         shift = G.body_shift_profile(swing_idx, self.offsets, n, body_shift)
-        dz = G.attitude_height_offsets(0.0, 0.0)
+        dz = {leg: dz4[i] for i, leg in enumerate(G.LEG_ORDER)}
         per_leg = {}
         for leg in G.LEG_ORDER:
             xy = G.body_twist_xy_path(
                 G.HIP_POSITIONS[leg], G.LEG_SIGN_X[leg], G.LEG_SIGN_Y[leg], num_steps=n,
                 swing_fraction=swing_fraction, fwd_cm=fwd_stride, yaw_rad=yaw_rad,
-                center_height_z=STAND_HEIGHT + dz[leg], swing_height=SWING_HEIGHT,
+                center_height_z=STAND_HEIGHT + dz[leg], swing_height=swing,
                 stance_push=STANCE_PUSH)
             path = G.apply_body_shift(xy, leg, self.offsets, shift, n)
             per_leg[leg] = G.GaitIK(IK, path).get_gait_ik()
@@ -260,6 +261,281 @@ def support_margin(pts, point=(0.0, 0.0)):
 
 
 # =============================================================================
+# Terrain: height field under the robot, ToF ray marching and the ToF analysis
+# =============================================================================
+
+# Foothold codes, indices into FOOTHOLDS
+FH_SAFE, FH_UNKNOWN, FH_ROUGH, FH_SLOPE, FH_EDGE, FH_STEP_UP, FH_BLOCKED, FH_DROP, FH_OCCLUDED = range(9)
+TERRAIN_PRESETS = {
+    'rubble': 'Rough ground: random bumps and dips, up to plus or minus 7 cm, 3.4 m long',
+    'curb': 'One 7 cm ledge up, 1.4 m plateau, 7 cm ledge down',
+    'stairs': 'Three 5 cm risers up, a 15 cm plateau, three risers down',
+    'slope': '8 degree ramp up to a 17 cm plateau, then back down',
+}
+STEP_MIN_CM = 4.0          # a rise of this much within 20 cm of range is a step
+STEP_BLOCK_CM = 14.0       # taller than the swing can clear
+ROUGH_MIN_CM = 1.2         # rms of the lane height about its fit
+MAX_SWING_CM = 13.0
+
+
+def _smooth(x, lo, hi):
+    t = clamp((x - lo) / (hi - lo), 0.0, 1.0)
+    return t * t * (3.0 - 2.0 * t)
+
+
+class Terrain:
+    """Rectangular patches of a height grid (cm), each laid out along a compass
+    heading. Everywhere outside a patch the ground is flat at height 0. Patches start
+    and end at height 0 so the ground is continuous."""
+
+    _counter = [0]                  # versions never repeat, even across a reset
+
+    def __init__(self):
+        self.patches = []
+        self.version = 0
+        self.hmax_m = 0.0
+        self.hmin_m = 0.0
+
+    def clear(self):
+        self.patches = []
+        self._finish()
+
+    def _finish(self):
+        Terrain._counter[0] += 1
+        self.version = Terrain._counter[0]
+        hs = [v for p in self.patches for v in p['h']]
+        self.hmax_m = max(hs) / 100.0 if hs else 0.0
+        self.hmin_m = min(hs) / 100.0 if hs else 0.0
+
+    def add_patch(self, name, ox, oy, heading_deg, width, length, cell, fn):
+        nv, nu = int(round(length / cell)) + 1, int(round(width / cell)) + 1
+        grid = [0.0] * (nv * nu)
+        for i in range(1, nv - 1):
+            v = i * cell
+            for j in range(1, nu - 1):
+                grid[i * nu + j] = fn(v, j * cell - width / 2.0)
+        th = math.radians(heading_deg)
+        fx, fy = math.sin(th), math.cos(th)
+        cx, cy = ox + fx * length / 2.0, oy + fy * length / 2.0
+        self.patches.append({
+            'name': name, 'ox': ox, 'oy': oy, 'heading': heading_deg, 'fx': fx, 'fy': fy,
+            'rx': fy, 'ry': -fx, 'width': width, 'length': length, 'cell': cell,
+            'nv': nv, 'nu': nu, 'h': grid, 'cx': cx, 'cy': cy,
+            'rad': math.hypot(width, length) / 2.0})
+        self._finish()
+
+    def near(self, x, y, margin=1.0):
+        for p in self.patches:
+            if math.hypot(x - p['cx'], y - p['cy']) < p['rad'] + margin:
+                return True
+        return False
+
+    def height_cm(self, x, y):
+        total = 0.0
+        for p in self.patches:
+            dx, dy = x - p['ox'], y - p['oy']
+            v = dx * p['fx'] + dy * p['fy']
+            if v < 0.0 or v >= p['length']:
+                continue
+            u = dx * p['rx'] + dy * p['ry'] + p['width'] * 0.5
+            if u < 0.0 or u >= p['width']:
+                continue
+            cell, nu = p['cell'], p['nu']
+            gv, gu = v / cell, u / cell
+            i, j = int(gv), int(gu)
+            if i > p['nv'] - 2:
+                i = p['nv'] - 2
+            if j > nu - 2:
+                j = nu - 2
+            fv, fu = gv - i, gu - j
+            h, b = p['h'], i * nu + j
+            total += (h[b] * (1.0 - fu) + h[b + 1] * fu) * (1.0 - fv) \
+                + (h[b + nu] * (1.0 - fu) + h[b + nu + 1] * fu) * fv
+        return total
+
+    def build_preset(self, name, ox, oy, heading_deg, seed=1):
+        """Replace the terrain with one preset starting at (ox, oy), laid along heading."""
+        if name not in TERRAIN_PRESETS:
+            return False
+        self.patches = []
+        rng = random.Random(seed)
+        if name == 'curb':
+            def fn(v, u):
+                return 7.0 if 0.8 <= v < 2.2 else 0.0
+            self.add_patch(name, ox, oy, heading_deg, 1.8, 3.0, 0.02, fn)
+        elif name == 'stairs':
+            bands = [(0.6, 0.95, 5.0), (0.95, 1.3, 10.0), (1.3, 1.65, 15.0), (1.65, 2.5, 15.0),
+                     (2.5, 2.85, 10.0), (2.85, 3.2, 5.0)]
+            def fn(v, u):
+                for a, b, h in bands:
+                    if a <= v < b:
+                        return h
+                return 0.0
+            self.add_patch(name, ox, oy, heading_deg, 1.8, 3.8, 0.02, fn)
+        elif name == 'slope':
+            tan = math.tan(math.radians(8.0))
+            def fn(v, u):
+                if v < 0.6 or v > 4.0:
+                    return 0.0
+                if v < 1.8:
+                    return (v - 0.6) * tan * 100.0
+                if v < 2.8:
+                    return 1.2 * tan * 100.0
+                return (4.0 - v) * tan * 100.0
+            self.add_patch(name, ox, oy, heading_deg, 1.8, 4.6, 0.03, fn)
+        else:                                                    # rubble
+            width, length, cell = 1.8, 3.4, 0.03
+            nv, nu = int(round(length / cell)) + 1, int(round(width / cell)) + 1
+            field = [0.0] * (nv * nu)
+            for _ in range(90):
+                v0, u0 = rng.uniform(0.2, length - 0.2), rng.uniform(-width / 2, width / 2)
+                sig, amp = rng.uniform(0.07, 0.16), rng.uniform(2.5, 5.5) * rng.choice((-1.0, 1.0))
+                rad = int(3.0 * sig / cell) + 1
+                ci, cj = int(v0 / cell), int((u0 + width / 2) / cell)
+                for i in range(max(0, ci - rad), min(nv, ci + rad + 1)):
+                    dv = i * cell - v0
+                    for j in range(max(0, cj - rad), min(nu, cj + rad + 1)):
+                        du = j * cell - width / 2 - u0
+                        field[i * nu + j] += amp * math.exp(-(dv * dv + du * du) / (2 * sig * sig))
+            def fn(v, u):
+                i, j = int(round(v / cell)), int(round((u + width / 2) / cell))
+                win = _smooth(v, 0.15, 0.45) * _smooth(length - v, 0.15, 0.45) \
+                    * _smooth(u + width / 2, 0.0, 0.25) * _smooth(width / 2 - u, 0.0, 0.25)
+                return clamp(field[i * nu + j] * win, -7.0, 7.0)
+            self.add_patch(name, ox, oy, heading_deg, width, length, cell, fn)
+        return True
+
+    def dump(self):
+        return {'ver': self.version, 'patches': [{
+            'name': p['name'], 'ox': p['ox'], 'oy': p['oy'], 'heading': p['heading'],
+            'width': p['width'], 'length': p['length'], 'cell': p['cell'],
+            'nv': p['nv'], 'nu': p['nu'], 'h': [round(v, 1) for v in p['h']]}
+            for p in self.patches], 'presets': TERRAIN_PRESETS}
+
+
+def plane_fit(pts):
+    """Least squares z = z0 + a x + b y through (x, y, z) points; None if degenerate."""
+    n = len(pts)
+    if n < 3:
+        return None
+    sx = sum(p[0] for p in pts); sy = sum(p[1] for p in pts); sz = sum(p[2] for p in pts)
+    sxx = sum(p[0] * p[0] for p in pts); syy = sum(p[1] * p[1] for p in pts)
+    sxy = sum(p[0] * p[1] for p in pts)
+    sxz = sum(p[0] * p[2] for p in pts); syz = sum(p[1] * p[2] for p in pts)
+    m = [[n, sx, sy, sz], [sx, sxx, sxy, sxz], [sy, sxy, syy, syz]]
+    for col in range(3):
+        piv = max(range(col, 3), key=lambda r: abs(m[r][col]))
+        if abs(m[piv][col]) < 1e-9:
+            return None
+        m[col], m[piv] = m[piv], m[col]
+        for r in range(3):
+            if r != col:
+                f = m[r][col] / m[col][col]
+                for k in range(col, 4):
+                    m[r][k] -= f * m[col][k]
+    return tuple(m[i][3] / m[i][i] for i in range(3))
+
+
+def ray_march(terr, ox, oy, oz, dx, dy, dz, tmax=2.0, step=0.04):
+    """Distance along a ray (metres) to the height field, 1e9 if none within tmax."""
+    hmax = terr.hmax_m
+    if dz >= 0.0 and oz > hmax:
+        return 1e9
+    prev = oz - terr.height_cm(ox, oy) / 100.0
+    t = step
+    while t <= tmax:
+        z = oz + dz * t
+        if dz >= 0.0 and z > hmax:
+            return 1e9
+        d = z - terr.height_cm(ox + dx * t, oy + dy * t) / 100.0
+        if d <= 0.0:
+            return (t - step) + step * prev / (prev - d) if prev > d else t
+        prev = d
+        t += step
+    return 1e9
+
+
+def _median(vals):
+    s = sorted(vals)
+    n = len(s)
+    return s[n // 2] if n % 2 else 0.5 * (s[n // 2 - 1] + s[n // 2])
+
+
+def _line_fit(xs, ys):
+    n = len(xs)
+    mx, my = sum(xs) / n, sum(ys) / n
+    sxx = sum((x - mx) ** 2 for x in xs)
+    b = sum((x - mx) * (y - my) for x, y in zip(xs, ys)) / sxx if sxx > 1e-9 else 0.0
+    a = my - b * mx
+    rms = math.sqrt(sum((y - a - b * x) ** 2 for x, y in zip(xs, ys)) / n)
+    return a, b, rms
+
+
+def classify_patch(pts):
+    """Foothold code for a set of (forward cm, height cm) ground points."""
+    if len(pts) < 4:
+        return FH_UNKNOWN
+    near = [h for f, h in pts if f < 38.0]
+    far = [h for f, h in pts if f >= 46.0]
+    if near and far:
+        dj = sum(far) / len(far) - sum(near) / len(near)
+        if dj >= STEP_BLOCK_CM:
+            return FH_BLOCKED
+        if dj >= STEP_MIN_CM:
+            return FH_STEP_UP
+        if dj <= -STEP_MIN_CM:
+            return FH_DROP
+    a, b, rms = _line_fit([p[0] for p in pts], [p[1] for p in pts])
+    if rms > ROUGH_MIN_CM:
+        return FH_ROUGH
+    if abs(math.degrees(math.atan(b))) > 5.0:
+        return FH_SLOPE
+    return FH_SAFE
+
+
+def analyze_terrain(points):
+    """What the ToF pipeline reads from one depth frame. `points` are (forward cm,
+    lateral cm right, height cm above the ground under the body). Looks at the lane
+    in front of the body, 56 cm wide, from 10 to 100 cm out."""
+    lane = [(f, h) for f, l, h in points if abs(l) <= 28.0 and 10.0 <= f <= 100.0]
+    bins = []
+    for k in range(9):
+        lo = 10.0 + 10.0 * k
+        vals = [h for f, h in lane if lo <= f < lo + 10.0]
+        bins.append((lo + 5.0, _median(vals) if len(vals) >= 2 else None))
+    valid = [(d, h) for d, h in bins if h is not None]
+    out = {'profile': [[d, None if h is None else round(h, 1)] for d, h in bins],
+           'slope_deg': 0.0, 'rough_cm': 0.0, 'step': None, 'blocked': False,
+           'unknown': len(valid) < 3, 'swing_need': None, 'feet': [FH_SAFE] * 4,
+           'lane_n': len(lane)}
+    # a step: the largest rise or fall over a 20 cm span of range
+    best = None
+    for k in range(len(bins) - 2):
+        a, b = bins[k][1], bins[k + 2][1]
+        if a is None or b is None:
+            continue
+        jump = b - a
+        if abs(jump) >= STEP_MIN_CM and (best is None or abs(jump) > abs(best[1])):
+            best = (bins[k][0] + 10.0, jump)
+    if best:
+        out['step'] = {'dist': best[0], 'delta': round(best[1], 1)}
+        if abs(best[1]) >= STEP_BLOCK_CM and best[0] <= 45.0:
+            out['blocked'] = True
+    if len(valid) >= 3:
+        a, b, _ = _line_fit([d for d, h in valid], [h for d, h in valid])
+        pf = [f for f, h in lane]
+        ph = [h for f, h in lane]
+        _, _, rms = _line_fit(pf, ph) if len(lane) >= 6 else (0, 0, 0.0)
+        out['slope_deg'] = round(math.degrees(math.atan(b)), 1)
+        out['rough_cm'] = round(rms, 2)
+    # footholds of the two front feet: the 24 cm wide strip beside each hip
+    for leg, sign in ((0, -1.0), (1, 1.0)):
+        strip = [(f, h) for f, l, h in points if 22.0 <= f <= 62.0 and 8.0 <= sign * l <= 32.0]
+        out['feet'][leg] = classify_patch(strip)
+    return out
+
+
+# =============================================================================
 # One joint: Pico PID + BTS7960 + goBILDA motor
 # =============================================================================
 
@@ -276,6 +552,7 @@ class Joint:
         self.amps = 0.0
         self.saturated_s = 0.0
         self.jammed = False
+        self.blocked = False       # foot is against a ledge (terrain stub)
         self.load = 0.0            # fraction of stall torque
 
     def step(self, dt, vbat, powered):
@@ -296,7 +573,7 @@ class Joint:
             ramp = clamp(abs(err) - DEADBAND_DEG, 0.0, 1.0)
             self.duty = clamp(raw * ramp, -1.0, 1.0)
         v_cmd = self.duty * self.free * (vbat / 12.0) * (1.0 - 0.6 * self.load)
-        if self.jammed:
+        if self.jammed or self.blocked:
             self.vel = 0.0
         else:
             self.vel += (v_cmd - self.vel) * (1.0 - math.exp(-dt / MOTOR_TAU))
@@ -305,7 +582,7 @@ class Joint:
         torque_frac = clamp(self.load + 0.08 * min(1.0, speed_frac * 8)
                             + 0.5 * abs(self.duty) * (1.0 - speed_frac), 0.0, 1.0)
         self.amps = 0.15 + STALL_A * torque_frac
-        if self.jammed and abs(self.duty) > 0.05:
+        if (self.jammed or self.blocked) and abs(self.duty) > 0.05:
             self.amps = STALL_A * abs(self.duty)
         # Stall timer: time at full duty without moving. Real motion drains it; a
         # stationary joint that is not pushing (waiting in its deadband) keeps it, so a
@@ -351,6 +628,29 @@ class Robot:
             self.tick_t = 0.0
             self.gait_fwd, self.gait_yaw = STRIDE_CM, 0.0
             self.gait_sent_dir, self.gait_sent_stride, self.gait_sent_t = 0.0, 1.0, -9.0
+            self.gait_swing, self.gait_dz = SWING_HEIGHT, (0.0, 0.0, 0.0, 0.0)
+            self.gait_sent_swing, self.gait_sent_dz = SWING_HEIGHT, (0.0, 0.0, 0.0, 0.0)
+            # terrain: height field, contact solve, and the ToF-driven gait adjustments
+            self.terrain = Terrain()
+            self.stub = [False] * 4
+            self.stub_count = [0] * 4
+            self.liftoff = [0.0] * 4
+            self.body_z = STAND_HEIGHT
+            self.slope_a = self.slope_c = 0.0
+            self.tilt_roll = self.tilt_pitch = 0.0
+            self.ground_cm = 0.0
+            self.climb = 1.0
+            self.tv = None
+            self.tv_next = 0.0
+            self.tv_wall = 0.0
+            self.swing_cmd = SWING_HEIGHT
+            self.swing_hold_pos = (0.0, 0.0)
+            self.level_dz = (0.0, 0.0, 0.0, 0.0)
+            self.lvl_roll = self.lvl_pitch = 0.0
+            self.fh_hist = []
+            self.rear_feet = [FH_SAFE, FH_SAFE]
+            self.tof_rng = random.Random(5)
+            self.tof_cache = {}
             self.swing = [False] * 4
             self.faults = set()
             self.events = []
@@ -503,10 +803,14 @@ class Robot:
         scale = 0.0 if self.manual_hold else 1.0
         scale *= self.avoid_stride / 100.0 * self.terrain_stride / 100.0
         d = clamp(self.direction + self.avoid_steer, -90, 90)
-        if (abs(d - self.gait_sent_dir) > 5 or abs(scale - self.gait_sent_stride) > 0.05) \
+        swing, dz = self.swing_cmd, self.level_dz
+        if (abs(d - self.gait_sent_dir) > 5 or abs(scale - self.gait_sent_stride) > 0.05
+                or abs(swing - self.gait_sent_swing) > 0.4 or dz != self.gait_sent_dz) \
                 and self.t - self.gait_sent_t > 0.3:
             self.gait_fwd, self.gait_yaw = steering_command(d, scale)
             self.gait_sent_dir, self.gait_sent_stride, self.gait_sent_t = d, scale, self.t
+            self.gait_sent_swing, self.gait_sent_dz = swing, dz
+            self.gait_swing, self.gait_dz = swing, dz
 
     def leg_targets(self, leg):
         """Joint targets (standardized) for one leg, and whether it is in swing."""
@@ -516,10 +820,70 @@ class Robot:
         base = [home[i] + (stand[i] - home[i]) * self.ramp for i in range(3)]
         if self.walk_blend <= 0.0 or self.ramp < 0.99 or self.aborted[leg]:
             return base, False
-        step = GAIT.build(self.gait_fwd, self.gait_yaw)[leg][(self.tick + GAIT.offsets[leg]) % n]
+        step = GAIT.build(self.gait_fwd, self.gait_yaw, self.gait_swing,
+                          self.gait_dz)[leg][(self.tick + GAIT.offsets[leg]) % n]
         w = self.walk_blend
         out = [base[i] + (step[i] - base[i]) * w for i in range(3)]
         return out, bool(step[3]) and w > 0.5
+
+    # ---- terrain contact ----------------------------------------------------------
+    def terrain_contact(self, feet, planted):
+        """Where the feet meet the height field. With flat ground nearby this is the
+        plain rule (a foot at full extension is down). Near a terrain patch the body
+        rests on its planted feet: fit the plane z0 + a x + c y through the planted
+        feet, which gives the body height and tilt, and then a swinging foot is down
+        when it reaches the ground and a foot driven into the ledge is a stub."""
+        tr = self.terrain
+        self.ground_cm = tr.height_cm(self.x, self.y) if tr.patches else 0.0
+        stub = [False] * 4
+        sol = None
+        if tr.patches and tr.near(self.x, self.y, 1.2) and len(feet) == 4:
+            c, s = math.cos(self.yaw), math.sin(self.yaw)
+            q, hg = {}, {}
+            for leg, f in feet.items():
+                wx = self.x + (f[0] * c - f[1] * s) / 100.0
+                wy = self.y + (f[0] * s + f[1] * c) / 100.0
+                hg[leg] = tr.height_cm(wx, wy)
+                q[leg] = hg[leg] + f[2]                      # body height at the foot when it touches
+            for l in G.LEG_ORDER:
+                if not self.swing[l]:
+                    self.liftoff[l] = hg[l]                   # ground height where this foot last stood
+            P = [l for l in G.LEG_ORDER if not self.swing[l]] or list(G.LEG_ORDER)
+            for _ in range(3):
+                sol = plane_fit([(feet[l][0], feet[l][1], q[l]) for l in P])
+                if sol is None:
+                    break
+                z0, a, cc = sol
+                clr = {l: z0 + a * feet[l][0] + cc * feet[l][1] - q[l] for l in G.LEG_ORDER}
+                # a swinging foot is stubbed when the ground under it has risen, since the
+                # foot left the ground, by more than the foot has been lifted
+                stub = [bool(self.swing[l]) and hg[l] - self.liftoff[l]
+                        > (STAND_HEIGHT + self.gait_dz[l] - feet[l][2]) + 2.0 for l in G.LEG_ORDER]
+                newP = [l for l in G.LEG_ORDER if clr[l] <= 1.0 and not stub[l]]
+                if len(newP) >= 3 and set(newP) != set(P):
+                    P = newP
+                    continue
+                break
+            if sol is not None:
+                planted = set(P) if len(P) >= 3 else set()
+        if sol is not None:
+            z0, a, cc = sol
+        else:
+            z0, a, cc = STAND_HEIGHT, 0.0, 0.0
+        k = 0.4
+        self.body_z += (z0 - self.body_z) * k
+        self.slope_a += (a - self.slope_a) * k
+        self.slope_c += (cc - self.slope_c) * k
+        self.tilt_roll = -math.degrees(math.atan(self.slope_a))
+        self.tilt_pitch = math.degrees(math.atan(self.slope_c))
+        self.climb = 1.0 + 3.0 * abs(math.sin(math.radians(max(abs(self.tilt_roll), abs(self.tilt_pitch)))))
+        for leg in G.LEG_ORDER:
+            if stub[leg] and not self.stub[leg]:
+                self.stub_count[leg] += 1
+                self.event('stub', leg)
+            self.joints[leg][1].blocked = self.joints[leg][2].blocked = stub[leg]
+        self.stub = stub
+        return planted
 
     # ---- kinematics and odometry (feet pinned to the ground) ---------------------
     def update_kinematics(self):
@@ -537,6 +901,7 @@ class Robot:
             self.nodes[leg] = pts
             feet[leg] = pts['foot']
         planted = {leg for leg, f in feet.items() if f[2] >= GROUND_Z}
+        planted = self.terrain_contact(feet, planted)
         self.planted = [leg in planted for leg in G.LEG_ORDER]
         moving = self.walk_blend > 0.05 and self.ramp > 0.99
         self.margin = support_margin([(feet[l][0], feet[l][1]) for l in planted]) if feet else 9.9
@@ -610,6 +975,8 @@ class Robot:
                     else:
                         jt.load = 0.04
                     jt.load *= clamp(self.ramp * 2.0, 0.0, 1.0)
+                    if j >= 1:
+                        jt.load *= self.climb
                     jt.step(dt, self.vbat, not dead)
                     total_a += jt.amps
                     if jt.saturated_s > 0.8 and not self.aborted[leg]:
@@ -645,6 +1012,8 @@ class Robot:
             down = [not p for p in self.planted]
             roll_t += 12.0 * ((down[0] + down[3]) - (down[1] + down[2])) * -1.0
             pitch_t += 12.0 * ((down[2] + down[3]) - (down[0] + down[1])) * -1.0
+        roll_t += self.tilt_roll
+        pitch_t += self.tilt_pitch
         self.roll += (roll_t - self.roll) * 0.15
         self.pitch += (pitch_t - self.pitch) * 0.15
         self.imu_roll = round(self.roll + rng.gauss(0, 0.05), 2)
@@ -721,6 +1090,70 @@ class Robot:
                     best = (fwd, lat)
         return best
 
+    def terrain_assist(self, tof_up):
+        """ToF terrain vision and the gait adjustments it drives: slower stride on rough
+        ground, a higher swing before a ledge, and body leveling from the IMU on a slope.
+        Runs only with the terrain check on and a terrain patch nearby."""
+        tr = self.terrain
+        self.lvl_roll += (self.imu_roll - self.lvl_roll) * 0.04
+        self.lvl_pitch += (self.imu_pitch + 0.3 - self.lvl_pitch) * 0.04
+        if not (self.terrain_enabled and tof_up and tr.patches and tr.near(self.x, self.y, 2.3)):
+            self.tv = None
+            self.swing_cmd = SWING_HEIGHT
+            self.level_dz = (0.0, 0.0, 0.0, 0.0)
+            return
+        wall = time.perf_counter()
+        if self.t >= self.tv_next and (self.speed_mult <= 1.5 or wall - self.tv_wall >= 0.08):
+            self.tv_next, self.tv_wall = self.t + 0.25, wall
+            _, pts = self.tof_frame(32, 24, noise=True, points=True)
+            self.tv = analyze_terrain(pts)
+            self.fh_hist.append((self.x, self.y, self.tv['feet'][0], self.tv['feet'][1]))
+            del self.fh_hist[:-80]
+            rear = [FH_SAFE, FH_SAFE]
+            for hx, hy, cl, cr in reversed(self.fh_hist):
+                if math.hypot(self.x - hx, self.y - hy) >= 0.8:
+                    rear = [cr, cl]                          # RR is the right side, RL the left
+                    break
+            self.rear_feet = rear
+        tv = self.tv
+        if tv is None:
+            return
+        step, slope, rough = tv['step'], tv['slope_deg'], tv['rough_cm']
+        state, stride, need = 1, 100, None
+        if tv['blocked']:
+            state, stride = 4, 0
+        elif step and step['dist'] <= 70.0:
+            # keep the stride long: a short stride starts every swing right beside the
+            # ledge, where no swing height can clear it
+            state, stride = 3, 80
+            need = clamp(step['delta'] + 5.0, SWING_HEIGHT, MAX_SWING_CM) if step['delta'] > 0 else 7.0
+        elif step:
+            state, stride = 2, 80
+        elif rough > ROUGH_MIN_CM:
+            state, stride, need = 2, 75, clamp(5.0 + 1.5 * rough, 6.0, 9.0)
+        elif abs(slope) > 10.0:
+            state, stride = 3, 60
+        elif abs(slope) > 5.0:
+            state, stride = 2, 80
+        elif tv['unknown']:
+            state, stride = 2, 70
+        if state > self.terrain_state:
+            self.terrain_state = state
+        self.terrain_stride = min(self.terrain_stride, stride)
+        if not any(self.terrain_legs):
+            self.terrain_legs = [tv['feet'][0], tv['feet'][1], self.rear_feet[0], self.rear_feet[1]]
+        if need:
+            self.swing_cmd, self.swing_hold_pos = need, (self.x, self.y)
+        elif math.hypot(self.x - self.swing_hold_pos[0], self.y - self.swing_hold_pos[1]) > 1.05:
+            self.swing_cmd = SWING_HEIGHT                 # the rear feet have passed the last ledge
+        if 'imu_fail' in self.faults:
+            self.level_dz = (0.0, 0.0, 0.0, 0.0)
+        else:
+            r = math.copysign(max(0.0, abs(self.lvl_roll) - 1.5), self.lvl_roll)
+            p = math.copysign(max(0.0, abs(self.lvl_pitch) - 1.5), self.lvl_pitch)
+            dz = G.attitude_height_offsets(r, p)
+            self.level_dz = tuple(round(dz[l] * 2.0) / 2.0 for l in G.LEG_ORDER)
+
     def perception(self):
         tof_up = 'tof_fail' not in self.faults
         self.terrain_available = 1 if tof_up else 0
@@ -744,6 +1177,7 @@ class Robot:
             self.terrain_legs = [0, 0, 0, 0]
             if not tof_up:
                 self.terrain_enabled = 0
+        self.terrain_assist(tof_up)
         cam_up = 'camera_fail' not in self.faults
         if self.avoid_enabled and cam_up:
             self.vision_ms = round(380 + self.rng.gauss(0, 25))
@@ -971,6 +1405,7 @@ class Robot:
                     'nodes': {k: [round(c, 2) for c in v] for k, v in nodes.items()} if nodes else None,
                     'planted': self.planted[leg], 'swing': self.swing[leg],
                     'aborted': self.aborted[leg], 'homed': self.homed[leg] == 1,
+                    'stub': self.stub[leg], 'stubs': self.stub_count[leg],
                     'link_down': self.link_down(leg),
                     'joints': [{
                         'name': JOINTS[j], 'angle': round(js[j].angle, 1),
@@ -1008,7 +1443,34 @@ class Robot:
                 'faults': sorted(self.faults), 'events': self.events[:6],
                 'speed_mult': self.speed_mult, 'nav_mode': self.nav_mode,
                 'manual_hold': self.manual_hold,
+                'body_z': round(self.body_z, 2), 'slope_a': round(self.slope_a, 4),
+                'slope_c': round(self.slope_c, 4), 'tilt_roll': round(self.tilt_roll, 1),
+                'tilt_pitch': round(self.tilt_pitch, 1), 'ground_cm': round(self.ground_cm, 1),
+                'terrain_ver': self.terrain.version, 'terrain_active': bool(self.terrain.patches),
+                'tof_terrain': self.terrain_view(),
             }
+
+    def terrain_view(self):
+        """What the ToF terrain check sees and decided, for the page."""
+        tv = self.tv
+        near = self.terrain.patches and self.terrain.near(self.x, self.y, 2.3)
+        out = {'assist': bool(self.terrain_enabled), 'near': bool(near),
+               'swing_cm': round(self.swing_cmd, 1), 'level_dz': list(self.level_dz),
+               'gait_swing_cm': round(self.gait_swing, 1), 'profile': None, 'truth': None,
+               'slope_deg': None, 'rough_cm': None, 'step': None, 'blocked': False,
+               'feet': [FOOTHOLDS[c] for c in self.terrain_legs]}
+        if near:
+            h = math.radians(self.heading)
+            fx, fy = math.sin(h), math.cos(h)
+            base = self.terrain.height_cm(self.x, self.y)
+            out['truth'] = [[10.0 * k + 15.0,
+                             round(self.terrain.height_cm(self.x + fx * (0.1 * k + 0.15),
+                                                          self.y + fy * (0.1 * k + 0.15)) - base, 1)]
+                            for k in range(9)]
+        if tv:
+            out.update(profile=tv['profile'], slope_deg=tv['slope_deg'], rough_cm=tv['rough_cm'],
+                       step=tv['step'], blocked=tv['blocked'])
+        return out
 
     def local_waypoints(self):
         cos_lat = math.cos(math.radians(ORIGIN_LAT))
@@ -1016,18 +1478,36 @@ class Robot:
                 for w in self.waypoints]
 
     # ---- images ----------------------------------------------------------------
-    def tof_frame(self, w=80, h=60):
-        """Depth image, cm: ray-cast over a flat floor and the boxes. Camera at the
-        front, 20 cm up, pitched 30 deg down, 70 x 55 deg field of view."""
+    def tof_size(self):
+        """Depth image size for the page and the feed: ray marching over a terrain
+        patch costs more, so the picture is smaller there."""
+        return (48, 36) if self.terrain.patches and self.terrain.near(self.x, self.y, 2.3) else (80, 60)
+
+    def tof_frame(self, w=80, h=60, noise=False, points=False):
+        """Depth image, cm: ray-cast over the floor, the terrain height field and the
+        boxes. Camera at the body, 20 cm over the ground under it, pitched 30 deg down
+        (plus the body's own tilt), 70 x 55 deg field of view. With points=True also
+        returns (forward cm, lateral cm, height cm over the ground under the body)."""
         with self.lock:
             hh = math.radians(self.heading)
             boxes = list(self.obstacles)
             bx, by = self.x, self.y
-        cam_h, pitch = 0.20, math.radians(30.0)
+            terr = self.terrain if self.terrain.patches and self.terrain.near(bx, by, 2.3) else None
+            tilt = self.tilt_pitch if terr else 0.0
+            key = (w, h, round(bx, 2), round(by, 2), round(self.heading, 0), self.terrain.version,
+                   len(boxes))
+            cached = None if (noise or points or terr is None) else self.tof_cache.get(key)
+        if cached and time.monotonic() - cached[0] < 0.15:
+            return cached[1]
+        cam_h, pitch = 0.20, math.radians(30.0 - tilt)
+        gz = terr.height_cm(bx, by) / 100.0 if terr else 0.0
         hfov, vfov = math.radians(70.0), math.radians(55.0)
         fx, fy = math.sin(hh), math.cos(hh)
         rx, ry = fy, -fx
-        rows = []
+        rows, pts = [], []
+        rng = self.tof_rng
+        if terr is not None:
+            boxes = [dict(o, z0=terr.height_cm(o['x'], o['y']) / 100.0) for o in boxes]
         for r in range(h):
             row = []
             elev = pitch - (r / (h - 1) - 0.5) * vfov
@@ -1036,26 +1516,39 @@ class Robot:
                 horiz = math.cos(elev)
                 dxl, dyl, dzl = math.cos(az) * horiz, math.sin(az) * horiz, -math.sin(elev)
                 dx, dy, dz = fx * dxl + rx * dyl, fy * dxl + ry * dyl, dzl
-                best = cam_h / -dz if dz < -1e-6 else 1e9
+                if terr is None:
+                    best = cam_h / -dz if dz < -1e-6 else 1e9
+                else:
+                    best = ray_march(terr, bx, by, gz + cam_h, dx, dy, dz)
                 for o in boxes:
-                    t = ray_box(bx, by, cam_h, dx, dy, dz, o)
+                    t = ray_box(bx, by, gz + cam_h, dx, dy, dz, o)
                     if t is not None and t < best:
                         best = t
+                if noise and best < 2.0:
+                    best *= 1.0 + rng.gauss(0.0, 0.006)
                 row.append(round(best * 100.0) if best < 2.0 else 0)
+                if points and best < 2.0:
+                    pts.append(((dx * fx + dy * fy) * best * 100.0, (dx * rx + dy * ry) * best * 100.0,
+                                (cam_h + dz * best) * 100.0))
             rows.append(row)
-        return rows
+        if terr is not None and not (noise or points):
+            with self.lock:
+                if len(self.tof_cache) > 8:
+                    self.tof_cache.clear()
+                self.tof_cache[key] = (time.monotonic(), rows)
+        return (rows, pts) if points else rows
 
     def tof_jpeg(self):
         if Image is None:
             return None
-        depth = self.tof_frame()
+        depth = self.tof_frame(*self.tof_size())
         h, w = len(depth), len(depth[0])
         img = Image.new('RGB', (w, h))
         px = img.load()
         for r in range(h):
             for c in range(w):
                 px[c, r] = depth_color(depth[r][c])
-        img = img.resize((w * 6, h * 6), Image.NEAREST)
+        img = img.resize((480, 360), Image.NEAREST)
         buf = io.BytesIO()
         img.save(buf, 'JPEG', quality=80)
         return buf.getvalue()
@@ -1096,8 +1589,9 @@ class Robot:
 
 
 def ray_box(ox, oy, oz, dx, dy, dz, o):
-    lo = (o['x'] - o['w'] / 2, o['y'] - o['d'] / 2, 0.0)
-    hi = (o['x'] + o['w'] / 2, o['y'] + o['d'] / 2, o['h'])
+    z0 = o.get('z0', 0.0)
+    lo = (o['x'] - o['w'] / 2, o['y'] - o['d'] / 2, z0)
+    hi = (o['x'] + o['w'] / 2, o['y'] + o['d'] / 2, z0 + o['h'])
     t0, t1 = 0.0, 1e9
     for p, d, a, b in ((ox, dx, lo[0], hi[0]), (oy, dy, lo[1], hi[1]), (oz, dz, lo[2], hi[2])):
         if abs(d) < 1e-9:
@@ -1197,13 +1691,17 @@ class Handler(BaseHTTPRequestHandler):
         if path == '/sim/viz':
             return self._send(200, r.viz())
         if path == '/sim/tof':
-            return self._send(200, {'w': 80, 'h': 60,
-                                    'cm': [v for row in r.tof_frame(80, 60) for v in row]
+            w, h = r.tof_size()
+            return self._send(200, {'w': w, 'h': h,
+                                    'cm': [v for row in r.tof_frame(w, h) for v in row]
                                     if 'tof_fail' not in r.faults else None})
         if path == '/sim/scope':
             n = int((q.get('n') or ['300'])[0])
             with r.lock:
                 return self._send(200, {'samples': r.trace[-n:]})
+        if path == '/sim/terrain':
+            with r.lock:
+                return self._send(200, r.terrain.dump())
         if path == '/sim/faults':
             with r.lock:
                 return self._send(200, {'all': FAULTS, 'active': {k: True for k in r.faults}})
@@ -1342,6 +1840,20 @@ class Handler(BaseHTTPRequestHandler):
             except ValueError:
                 pass
             return self._send(200, {'ok': True, 'speed': r.speed_mult})
+        if path == '/sim/terrain':
+            name = str(form.get('preset', 'clear'))
+            with r.lock:
+                if name in ('clear', 'flat', ''):
+                    r.terrain.clear()
+                else:
+                    hd = r.heading
+                    fx, fy = math.sin(math.radians(hd)), math.cos(math.radians(hd))
+                    start = float(form.get('start', 1.0))
+                    ok = r.terrain.build_preset(name, r.x + fx * start, r.y + fy * start, hd,
+                                                int(float(form.get('seed', 1))))
+                    if not ok:
+                        return self._send(400, {'ok': False, 'error': 'unknown preset'})
+            return self._send(200, {'ok': True, 'ver': r.terrain.version})
         if path == '/sim/obstacle':
             with r.lock:
                 if form.get('clear'):
@@ -1659,6 +2171,105 @@ def selftest(verbose=True):
     check('navigation reaches the waypoint', api['navigation']['route_complete'],
           'distance %s m' % api['navigation']['distance_to_waypoint_m'])
     post('/nav_control', {'action': 'stop'})
+    # -- terrain: height field, contact, ToF vision and the gait response
+    tr = Terrain()
+    tr.build_preset('curb', 0.0, 1.0, 0.0)
+    check('terrain: curb is 7 cm high on the plateau, flat outside',
+          abs(tr.height_cm(0.0, 2.2) - 7.0) < 0.3 and abs(tr.height_cm(0.0, 0.5)) < 0.01
+          and abs(tr.height_cm(0.0, 4.5)) < 0.01)
+    rub = Terrain()
+    rub.build_preset('rubble', 0.0, 0.0, 0.0, 1)
+    hs = rub.patches[0]['h']
+    rms = math.sqrt(sum(v * v for v in hs) / len(hs))
+    check('terrain: rubble is rough (rms 1.5 to 4.5 cm, within plus or minus 7 cm)',
+          1.5 < rms < 4.5 and max(hs) <= 7.01 and min(hs) >= -7.01, 'rms %.2f cm' % rms)
+
+    def stage(preset, assist):
+        post('/sim/reset')
+        bring_up()
+        robot.obstacles = []
+        post('/sim/terrain', {'preset': preset})
+        if assist:
+            post('/toggle_terrain')
+        post('/go')
+
+    def walk(until_y, max_s, sample=None):
+        t_end = robot.t + max_s
+        while robot.y < until_y and robot.t < t_end and not any(robot.aborted):
+            run(0.5)
+            if sample:
+                sample()
+
+    stage('curb', False)
+    d = get('/sim/terrain')
+    check('terrain: placed through the API and served to the page',
+          get('/sim/viz')['terrain_active'] and d['patches'] and d['patches'][0]['name'] == 'curb')
+    tof = get('/sim/tof')
+    check('terrain: ToF depth image renders over terrain',
+          tof['cm'] is not None and tof['w'] * tof['h'] == len(tof['cm']) and max(tof['cm']) > 0, '%dx%d' % (tof['w'], tof['h']))
+    peak = [0.0]
+    walk(2.7, 80.0, lambda: peak.__setitem__(0, max(peak[0], max(j.amps for l in robot.joints for j in l))))
+    blind_front = robot.stub_count[0] + robot.stub_count[1]
+    check('blind gait stubs on the 7 cm ledge', sum(robot.stub_count) >= 1, 'stubs %d' % sum(robot.stub_count))
+    check('a stubbed leg is driven to stall current', peak[0] > 8.5, '%.1f A' % peak[0])
+    check('the body climbs onto the ledge', robot.ground_cm > 6.0 and robot.body_z > 40.0,
+          'ground %.1f cm, body z %.1f' % (robot.ground_cm, robot.body_z))
+
+    stage('curb', True)
+    seen = {'delta': 0.0, 'dist': None, 'swing': 0.0, 'stride': 100, 'fh': set()}
+
+    def sample_curb():
+        tv = robot.tv
+        if tv and tv['step'] and tv['step']['delta'] > seen['delta']:
+            seen['delta'], seen['dist'], seen['y'] = tv['step']['delta'], tv['step']['dist'], robot.y
+        seen['swing'] = max(seen['swing'], robot.swing_cmd)
+        seen['stride'] = min(seen['stride'], robot.terrain_stride)
+        seen['fh'].update(FOOTHOLDS[c] for c in robot.terrain_legs)
+
+    walk(2.7, 90.0, sample_curb)
+    check('ToF measures the ledge height (5.5 to 8.5 cm)', 5.5 <= seen['delta'] <= 8.5, '%.1f cm' % seen['delta'])
+    true_dist = (1.8 - seen.get('y', 0.0)) * 100.0
+    check('ToF locates the ledge (within 25 cm)', seen['dist'] is not None and abs(seen['dist'] - true_dist) < 25.0,
+          'read %s cm, true %.0f cm' % (seen['dist'], true_dist))
+    check('terrain check slows the stride before the ledge', seen['stride'] < 100, '%d %%' % seen['stride'])
+    check('terrain check raises the swing height (9 cm or more)', seen['swing'] >= 9.0, '%.1f cm' % seen['swing'])
+    check('footholds reported to the app include step_up', 'step_up' in seen['fh'], str(sorted(seen['fh'])))
+    check('assist: front legs stub no more often than blind',
+          robot.stub_count[0] + robot.stub_count[1] <= blind_front,
+          'assist %d, blind %d' % (robot.stub_count[0] + robot.stub_count[1], blind_front))
+    check('assist: no leg aborted on the curb', not any(robot.aborted))
+
+    stage('slope', True)
+    seen = {'slope': 0.0, 'pitch': 0.0, 'dz': 0.0}
+
+    def sample_slope():
+        tv = robot.tv
+        if tv:
+            seen['slope'] = max(seen['slope'], tv['slope_deg'])
+        seen['pitch'] = max(seen['pitch'], robot.imu_pitch)
+        seen['dz'] = max(seen['dz'], max(abs(v) for v in robot.level_dz))
+
+    walk(2.5, 90.0, sample_slope)
+    check('ToF reads the 8 degree ramp (5 to 11 degrees)', 5.0 <= seen['slope'] <= 11.0, '%.1f deg' % seen['slope'])
+    check('the body pitches up on the ramp (IMU)', seen['pitch'] > 2.0, '%.1f deg' % seen['pitch'])
+    check('body leveling engages from the IMU tilt', seen['dz'] >= 0.5, '%.1f cm' % seen['dz'])
+
+    stage('rubble', True)
+    seen = {'rough': 0.0, 'stride': 100, 'swing': 0.0}
+
+    def sample_rubble():
+        tv = robot.tv
+        if tv:
+            seen['rough'] = max(seen['rough'], tv['rough_cm'])
+        seen['stride'] = min(seen['stride'], robot.terrain_stride)
+        seen['swing'] = max(seen['swing'], robot.swing_cmd)
+
+    walk(2.6, 90.0, sample_rubble)
+    check('ToF reads rubble as rough', seen['rough'] > ROUGH_MIN_CM, '%.2f cm rms' % seen['rough'])
+    check('rough ground: stride slowed and swing raised', seen['stride'] < 100 and seen['swing'] > 5.5,
+          'stride %d %%, swing %.1f cm' % (seen['stride'], seen['swing']))
+    post('/sim/terrain', {'preset': 'clear'})
+    check('terrain can be cleared', not get('/sim/viz')['terrain_active'])
     # -- heartbeat timeout
     post('/sim/reset')
     bring_up()

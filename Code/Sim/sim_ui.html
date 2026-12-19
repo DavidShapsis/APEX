@@ -65,9 +65,14 @@ tr.wrong td{background:#2a0e12}
     <select id="speed"><option value="1">1x</option><option value="2">2x</option><option value="5">5x</option><option value="10">10x</option></select></div>
   <div class="grp">
     <button id="bAvoid" title="Vision obstacle avoidance">Avoidance</button>
-    <button id="bTerrain" title="ToF terrain check">Terrain check</button>
+    <button id="bTerrain" title="ToF terrain check: reads the ground ahead and adjusts stride, swing height and body leveling">Terrain assist (ToF)</button>
     <button id="bHold">March in place</button>
   </div>
+  <div class="grp"><label for="terrPreset">Terrain</label>
+    <select id="terrPreset"><option value="rubble">Rubble</option><option value="curb">Curb 7 cm</option>
+    <option value="stairs">Stairs 3 x 5 cm</option><option value="slope">Slope 8&deg;</option></select>
+    <button id="bTerr" title="Lay the terrain 1 m ahead of the robot, along its heading">Place ahead</button>
+    <button id="bTerrClear">Clear terrain</button></div>
   <div class="grp">
     <button id="bObs">+ Box ahead</button><button id="bClearObs">Clear boxes</button>
     <button id="bCharge">Recharge</button><button id="bReset">Reset</button>
@@ -111,6 +116,12 @@ tr.wrong td{background:#2a0e12}
       <div class="legend"><span style="--c:#f00">near</span><span style="--c:#f90">0.5 m</span><span style="--c:#1c3">1 m</span><span style="--c:#16f">1.5 m</span><span style="--c:#93e">2 m</span><span style="--c:#000">no return</span></div>
     </div>
     <div class="card">
+      <h2><span>ToF ground profile and gait response</span><span class="small" id="profNote"></span></h2>
+      <canvas id="scProf" width="700" height="190"></canvas>
+      <div class="legend"><span style="--c:#8b8b95">true ground</span><span style="--c:#f0a020">ToF reading (median per 10 cm)</span><span style="--c:#ff3b30">detected ledge</span></div>
+      <div class="chips" id="terrChips" style="margin-top:6px"></div>
+    </div>
+    <div class="card">
       <h2><span>Motor current, all 12 joints (A)</span><span class="small" id="curNote"></span></h2>
       <canvas id="scCur" width="700" height="170"></canvas>
       <div class="legend"><span style="--c:#4aa3ff">FL</span><span style="--c:#4ade80">FR</span><span style="--c:#ff9a3c">RR</span><span style="--c:#b48cff">RL</span><span style="--c:#8b8b95">pack A (right scale)</span></div>
@@ -149,11 +160,47 @@ $('speed').onchange=e=>post('/sim/speed',{x:e.target.value});
 $('bAvoid').onclick=()=>post('/toggle_avoid');
 $('bTerrain').onclick=()=>post('/toggle_terrain');
 $('bHold').onclick=()=>post('/manual_hold',{on:V&&V.manual_hold?0:1});
+$('bTerr').onclick=()=>post('/sim/terrain',{preset:$('terrPreset').value});
+$('bTerrClear').onclick=()=>post('/sim/terrain',{preset:'clear'});
 $('bObs').onclick=()=>{if(!V)return;const h=V.heading*Math.PI/180;post('/sim/obstacle',{x:V.x+1.2*Math.sin(h),y:V.y+1.2*Math.cos(h),w:.5,d:.4,h:.4});};
 $('bClearObs').onclick=()=>post('/sim/obstacle',{clear:1});
 $('bCharge').onclick=()=>post('/sim/battery',{soc:1});
 $('bReset').onclick=()=>post('/sim/reset');
 setInterval(()=>{if(!V)return; /* keep the operator heartbeat alive, as the app does */ fetch('/status').catch(()=>{});},1000);
+
+/* ---------------- terrain data ---------------- */
+let TERR=[], terrVer=-1, terrMesh=[];
+function hcol(h){const t=Math.max(0,Math.min(1,(h+8)/26)),a=[40,56,38],b=[118,148,82],c=[200,180,122];
+  const u=t<.5?t*2:(t-.5)*2,x=t<.5?a:b,y=t<.5?b:c;return [0,1,2].map(k=>Math.round(x[k]+(y[k]-x[k])*u));}
+function prepTerrain(d){
+  TERR=d.patches.map(p=>{
+    const th=p.heading*Math.PI/180,q=Object.assign({},p,{fx:Math.sin(th),fy:Math.cos(th)});q.rx=q.fy;q.ry=-q.fx;
+    const cv=document.createElement('canvas');cv.width=p.nu;cv.height=p.nv;const g=cv.getContext('2d'),im=g.createImageData(p.nu,p.nv);
+    for(let i=0;i<p.nv;i++)for(let j=0;j<p.nu;j++){const c=hcol(p.h[i*p.nu+j]),o=((p.nv-1-i)*p.nu+j)*4;im.data[o]=c[0];im.data[o+1]=c[1];im.data[o+2]=c[2];im.data[o+3]=255;}
+    g.putImageData(im,0,0);q.img=cv;return q;});
+  terrMesh=[];
+  for(const p of TERR){
+    const k=Math.max(1,Math.round(0.05/p.cell)),cm=v=>v*100;
+    const wx=(i,j)=>cm(p.ox+i*p.cell*p.fx+(j*p.cell-p.width/2)*p.rx),wy=(i,j)=>cm(p.oy+i*p.cell*p.fy+(j*p.cell-p.width/2)*p.ry);
+    for(let i=0;i+k<p.nv;i+=k)for(let j=0;j+k<p.nu;j+=k){
+      const h=(a,b)=>p.h[a*p.nu+b],h00=h(i,j),h01=h(i,j+k),h11=h(i+k,j+k),h10=h(i+k,j);
+      if(Math.max(h00,h01,h11,h10)<0.05&&Math.min(h00,h01,h11,h10)>-0.05)continue;       /* flat: the grid shows */
+      const gv=(h10+h11-h00-h01)/2,gu=(h01+h11-h00-h10)/2,sh=Math.max(.55,Math.min(1.35,1-0.09*(gu*0.7+gv*0.5)));
+      const c=hcol((h00+h01+h11+h10)/4).map(v=>Math.min(255,Math.round(v*sh)));
+      terrMesh.push({x:[wx(i,j),wx(i,j+k),wx(i+k,j+k),wx(i+k,j)],y:[wy(i,j),wy(i,j+k),wy(i+k,j+k),wy(i+k,j)],z:[h00,h01,h11,h10],
+        cx:wx(i+k/2,j+k/2),cy:wy(i+k/2,j+k/2),col:`rgb(${c[0]},${c[1]},${c[2]})`});}
+  }
+}
+function hAt(xm,ym){ /* ground height in cm at a world point in metres */
+  let tot=0;
+  for(const p of TERR){const dx=xm-p.ox,dy=ym-p.oy,v=dx*p.fx+dy*p.fy;if(v<0||v>=p.length)continue;
+    const u=dx*p.rx+dy*p.ry+p.width/2;if(u<0||u>=p.width)continue;
+    const gv=v/p.cell,gu=u/p.cell;let i=Math.floor(gv),j=Math.floor(gu);if(i>p.nv-2)i=p.nv-2;if(j>p.nu-2)j=p.nu-2;
+    const fv=gv-i,fu=gu-j,b=i*p.nu+j,h=p.h;
+    tot+=(h[b]*(1-fu)+h[b+1]*fu)*(1-fv)+(h[b+p.nu]*(1-fu)+h[b+p.nu+1]*fu)*fv;}
+  return tot;
+}
+async function syncTerrain(){try{const d=await getj('/sim/terrain');terrVer=d.ver;prepTerrain(d);}catch(e){}}
 
 /* ---------------- 3D view ---------------- */
 const cam={az:-35,el:30,zoom:1};
@@ -179,11 +226,12 @@ function makeProj(canvas,target){
 function bodyToWorld(V,p){ /* body frame point (cm, z down) -> world cm, z up, with tilt */
   const yaw=-V.heading*Math.PI/180,cy=Math.cos(yaw),sy=Math.sin(yaw);
   const r=V.roll*Math.PI/180,pt=V.pitch*Math.PI/180;
-  let x=p[0],y=p[1],z=V.stand_height-p[2];       /* z up, 0 at the ground when standing */
-  /* roll: + right side down, about the forward axis; pitch: + nose up, about the right axis */
-  const z1=z-x*Math.sin(r)*0.8, x1=x;
-  const z2=z1+y*Math.sin(pt)*0.8;
-  return [V.x*100+x1*cy-y*sy, V.y*100+x1*sy+y*cy, z2];
+  const x=p[0],y=p[1];
+  let z2;
+  if(V.terrain_active){ z2=V.body_z+V.slope_a*x+V.slope_c*y-p[2]; }       /* body plane from the contact solve */
+  else{ /* roll: + right side down, about the forward axis; pitch: + nose up, about the right axis */
+    const z=V.stand_height-p[2]; z2=z-x*Math.sin(r)*0.8+y*Math.sin(pt)*0.8; }
+  return [V.x*100+x*cy-y*sy, V.y*100+x*sy+y*cy, z2];
 }
 
 function line(g,a,b,col,w){g.strokeStyle=col;g.lineWidth=w;g.beginPath();g.moveTo(a[0],a[1]);g.lineTo(b[0],b[1]);g.stroke();}
@@ -192,7 +240,7 @@ function drawView(){
   const c=$('view'),g=c.getContext('2d');g.clearRect(0,0,c.width,c.height);
   g.fillStyle='#0c0c0f';g.fillRect(0,0,c.width,c.height);
   if(!V){return;}
-  const tgt=[V.x*100,V.y*100,18],P=makeProj(c,tgt);
+  const tgt=[V.x*100,V.y*100,Math.max(0,V.ground_cm)+18],P=makeProj(c,tgt);
   /* ground grid, fixed in the world (50 cm), so walking is visible */
   const gs=50,R=450,gx0=Math.floor((tgt[0]-R)/gs)*gs,gy0=Math.floor((tgt[1]-R)/gs)*gs;
   g.lineWidth=1;
@@ -200,30 +248,35 @@ function drawView(){
   for(let y=gy0;y<=tgt[1]+R;y+=gs){g.strokeStyle=(y%250===0)?'#2c2c36':'#1b1b22';const a=P(tgt[0]-R,y,0),b=P(tgt[0]+R,y,0);g.beginPath();g.moveTo(a[0],a[1]);g.lineTo(b[0],b[1]);g.stroke();}
   /* north marker */
   {const a=P(tgt[0],tgt[1]+R,0);g.fillStyle='#8b8b95';g.font='12px system-ui';g.fillText('N',a[0]-4,a[1]-4);}
+  /* terrain mesh, back to front */
+  {const R=330,it=[];for(const q of terrMesh){if(Math.abs(q.cx-tgt[0])>R||Math.abs(q.cy-tgt[1])>R)continue;
+      const a=[0,1,2,3].map(k=>P(q.x[k],q.y[k],q.z[k]));it.push([(a[0][2]+a[1][2]+a[2][2]+a[3][2])/4,q.col,a]);}
+    it.sort((a,b)=>b[0]-a[0]);
+    for(const [,col,a] of it){g.fillStyle=col;g.strokeStyle=col;g.lineWidth=1;g.beginPath();g.moveTo(a[0][0],a[0][1]);g.lineTo(a[1][0],a[1][1]);g.lineTo(a[2][0],a[2][1]);g.lineTo(a[3][0],a[3][1]);g.closePath();g.fill();g.stroke();}}
   /* trail and footprints */
   g.strokeStyle='#4aa3ff55';g.lineWidth=2;g.beginPath();
-  V.trail.forEach((t,i)=>{const p=P(t[0]*100,t[1]*100,0);i?g.lineTo(p[0],p[1]):g.moveTo(p[0],p[1]);});g.stroke();
-  V.prints.forEach(pr=>{const p=P(pr[1]*100,pr[2]*100,0);g.fillStyle=LEGC[NAMES.indexOf(pr[0])]+'66';g.beginPath();g.arc(p[0],p[1],3*p[3],0,7);g.fill();});
+  V.trail.forEach((t,i)=>{const p=P(t[0]*100,t[1]*100,hAt(t[0],t[1]));i?g.lineTo(p[0],p[1]):g.moveTo(p[0],p[1]);});g.stroke();
+  V.prints.forEach(pr=>{const p=P(pr[1]*100,pr[2]*100,hAt(pr[1],pr[2]));g.fillStyle=LEGC[NAMES.indexOf(pr[0])]+'66';g.beginPath();g.arc(p[0],p[1],3*p[3],0,7);g.fill();});
   /* obstacles: boxes */
   V.obstacles.forEach(o=>{const x0=(o.x-o.w/2)*100,x1=(o.x+o.w/2)*100,y0=(o.y-o.d/2)*100,y1=(o.y+o.d/2)*100,h=o.h*100;
     const T=[[x0,y0],[x1,y0],[x1,y1],[x0,y1]];
-    const bot=T.map(t=>P(t[0],t[1],0)),top=T.map(t=>P(t[0],t[1],h));
+    const z0=hAt(o.x,o.y),bot=T.map(t=>P(t[0],t[1],z0)),top=T.map(t=>P(t[0],t[1],z0+h));
     g.fillStyle='#8a4632';g.strokeStyle='#d98a6a';g.lineWidth=1.2;
     for(let i=0;i<4;i++){const j=(i+1)%4;g.beginPath();g.moveTo(bot[i][0],bot[i][1]);g.lineTo(bot[j][0],bot[j][1]);g.lineTo(top[j][0],top[j][1]);g.lineTo(top[i][0],top[i][1]);g.closePath();g.fill();g.stroke();}
     g.fillStyle='#b5634a';g.beginPath();top.forEach((p,i)=>i?g.lineTo(p[0],p[1]):g.moveTo(p[0],p[1]));g.closePath();g.fill();g.stroke();});
   /* waypoints */
-  (V.waypoints||[]).forEach((w,i)=>{const a=P(w[0]*100,w[1]*100,0),b=P(w[0]*100,w[1]*100,40);line(g,a,b,i<V.wp_index?'#4ade80':'#f0a020',2);g.fillStyle='#f0a020';g.beginPath();g.arc(b[0],b[1],5,0,7);g.fill();});
+  (V.waypoints||[]).forEach((w,i)=>{const zw=hAt(w[0],w[1]),a=P(w[0]*100,w[1]*100,zw),b=P(w[0]*100,w[1]*100,zw+40);line(g,a,b,i<V.wp_index?'#4ade80':'#f0a020',2);g.fillStyle='#f0a020';g.beginPath();g.arc(b[0],b[1],5,0,7);g.fill();});
   /* support polygon on the ground and the centre of mass */
   const feetW=V.legs.map(l=>l.nodes?bodyToWorld(V,l.nodes.foot):null);
   const pl=V.legs.map((l,i)=>l.planted&&feetW[i]?i:-1).filter(i=>i>=0);
   const gcol=V.margin_cm>=0?'#4ade80':'#ff3b30';
   if(pl.length>=2){g.fillStyle=gcol+'22';g.strokeStyle=gcol+'aa';g.lineWidth=1.5;g.beginPath();
-    const pts=pl.map(i=>P(feetW[i][0],feetW[i][1],0));
+    const pts=pl.map(i=>P(feetW[i][0],feetW[i][1],feetW[i][2]+0.3));
     /* order around the centroid */
     const cx=pts.reduce((s,p)=>s+p[0],0)/pts.length,cy=pts.reduce((s,p)=>s+p[1],0)/pts.length;
     pts.sort((a,b)=>Math.atan2(a[1]-cy,a[0]-cx)-Math.atan2(b[1]-cy,b[0]-cx));
     pts.forEach((p,i)=>i?g.lineTo(p[0],p[1]):g.moveTo(p[0],p[1]));g.closePath();g.fill();g.stroke();}
-  const com=P(V.x*100,V.y*100,0);g.strokeStyle=gcol;g.lineWidth=2;g.beginPath();g.arc(com[0],com[1],6,0,7);g.moveTo(com[0]-9,com[1]);g.lineTo(com[0]+9,com[1]);g.moveTo(com[0],com[1]-9);g.lineTo(com[0],com[1]+9);g.stroke();
+  const com=P(V.x*100,V.y*100,V.ground_cm);g.strokeStyle=gcol;g.lineWidth=2;g.beginPath();g.arc(com[0],com[1],6,0,7);g.moveTo(com[0]-9,com[1]);g.lineTo(com[0]+9,com[1]);g.moveTo(com[0],com[1]-9);g.lineTo(com[0],com[1]+9);g.stroke();
   /* body and legs, back to front */
   const bl=V.body_len/2,bw=V.body_wid/2;
   const corner=[[-bw,bl],[bw,bl],[bw,-bl],[-bw,-bl]].map(p=>P(...bodyToWorld(V,[p[0],p[1],0])));
@@ -246,12 +299,14 @@ function drawView(){
     const marks=[s,s,k]; /* roll at shoulder, pitch at the hip-to-knee pivot, knee at the knee */
     l.joints.forEach((j,ji)=>{if(!j.wrong)return;const m=ji===1?h:marks[ji];g.fillStyle='#ff3b30';g.beginPath();g.arc(m[0],m[1],8,0,7);g.fill();g.fillStyle='#fff';g.font='bold 10px system-ui';g.fillText('R',m[0]-3,m[1]+4);});
     g.fillStyle=l.planted?col:'#0c0c0f';g.strokeStyle=col;g.lineWidth=2.5;g.beginPath();g.arc(f[0],f[1],l.planted?7:5,0,7);g.fill();g.stroke();
+    if(l.stub){g.strokeStyle='#ff9a3c';g.lineWidth=3;g.beginPath();g.moveTo(f[0]-9,f[1]-9);g.lineTo(f[0]+9,f[1]+9);g.moveTo(f[0]+9,f[1]-9);g.lineTo(f[0]-9,f[1]+9);g.stroke();g.fillStyle='#ff9a3c';g.font='bold 11px system-ui';g.fillText('STUB',f[0]+10,f[1]-8);}
     g.fillStyle=col;g.font='bold 12px system-ui';g.fillText(l.name,h[0]-8,h[1]-10);});
   /* HUD */
   g.fillStyle='#e9e9ec';g.font='12px ui-monospace,Consolas,monospace';
   const lines=[`speed ${V.speed_cm_s.toFixed(1)} cm/s   yaw ${V.yaw_rate.toFixed(1)} deg/s   heading ${V.heading.toFixed(0)}`,
     `gait step ${V.tick}/${V.gait_steps}   blend ${V.walk_blend.toFixed(2)}   stand ${V.ramp.toFixed(2)}`,
     `support margin ${V.margin_cm<-50?'n/a (fewer than 3 feet down)':V.margin_cm.toFixed(1)+' cm'}   roll ${V.roll.toFixed(1)}  pitch ${V.pitch.toFixed(1)}`];
+  if(V.terrain_active)lines.push(`ground ${V.ground_cm.toFixed(1)} cm   body z ${V.body_z.toFixed(1)}   tilt roll ${V.tilt_roll.toFixed(1)} pitch ${V.tilt_pitch.toFixed(1)}`);
   lines.forEach((t,i)=>g.fillText(t,10,18+i*16));
 }
 
@@ -263,6 +318,7 @@ function drawMap(){
   V.trail.forEach(t=>{minx=Math.min(minx,t[0]);maxx=Math.max(maxx,t[0]);miny=Math.min(miny,t[1]);maxy=Math.max(maxy,t[1]);});
   V.obstacles.forEach(o=>{minx=Math.min(minx,o.x-o.w);maxx=Math.max(maxx,o.x+o.w);miny=Math.min(miny,o.y-o.d);maxy=Math.max(maxy,o.y+o.d);});
   (V.waypoints||[]).forEach(w=>{minx=Math.min(minx,w[0]);maxx=Math.max(maxx,w[0]);miny=Math.min(miny,w[1]);maxy=Math.max(maxy,w[1]);});
+  TERR.forEach(p=>{[[-p.width/2,0],[p.width/2,0],[-p.width/2,p.length],[p.width/2,p.length]].forEach(([u,v])=>{const x=p.ox+v*p.fx+u*p.rx,y=p.oy+v*p.fy+u*p.ry;minx=Math.min(minx,x);maxx=Math.max(maxx,x);miny=Math.min(miny,y);maxy=Math.max(maxy,y);});});
   const span=Math.max(5,maxx-minx+2,(maxy-miny+2)*W/H), s=Math.min(W/span,H/(span*H/W)), ppm=Math.max(20,Math.min(160,s));
   const cx=(minx+maxx)/2,cy=(miny+maxy)/2;
   const X=x=>W/2+(x-cx)*ppm,Y=y=>H/2-(y-cy)*ppm;
@@ -270,6 +326,8 @@ function drawMap(){
   const x0=Math.floor(cx-W/2/ppm),x1=Math.ceil(cx+W/2/ppm),y0=Math.floor(cy-H/2/ppm),y1=Math.ceil(cy+H/2/ppm);
   for(let x=x0;x<=x1;x++){g.strokeStyle=x===0?'#33333d':'#17171d';g.beginPath();g.moveTo(X(x),0);g.lineTo(X(x),H);g.stroke();if(x%2===0){g.fillStyle='#55555e';g.fillText(x+' m',X(x)+2,H-3);}}
   for(let y=y0;y<=y1;y++){g.strokeStyle=y===0?'#33333d':'#17171d';g.beginPath();g.moveTo(0,Y(y));g.lineTo(W,Y(y));g.stroke();}
+  TERR.forEach(p=>{g.save();g.translate(X(p.ox),Y(p.oy));g.rotate(p.heading*Math.PI/180);g.imageSmoothingEnabled=false;g.globalAlpha=.85;
+    g.drawImage(p.img,-p.width/2*ppm,-p.length*ppm,p.width*ppm,p.length*ppm);g.restore();});
   g.strokeStyle='#4aa3ff';g.lineWidth=2;g.beginPath();V.trail.forEach((t,i)=>i?g.lineTo(X(t[0]),Y(t[1])):g.moveTo(X(t[0]),Y(t[1])));g.stroke();
   V.prints.forEach(p=>{g.fillStyle=LEGC[NAMES.indexOf(p[0])]+'88';g.beginPath();g.arc(X(p[1]),Y(p[2]),2.5,0,7);g.fill();});
   V.obstacles.forEach(o=>{g.fillStyle='#8a4632';g.strokeStyle='#d98a6a';g.fillRect(X(o.x-o.w/2),Y(o.y+o.d/2),o.w*ppm,o.d*ppm);g.strokeRect(X(o.x-o.w/2),Y(o.y+o.d/2),o.w*ppm,o.d*ppm);});
@@ -291,15 +349,16 @@ function drawMap(){
 
 /* ---------------- ToF depth image ---------------- */
 function depthRGB(cm){if(cm<=0)return [0,0,0];const f=Math.min(1,cm/200),st=[[1,0,0],[1,.6,0],[.1,.8,.2],[.1,.4,1],[.6,.2,.9]];const p=f*4,i=Math.min(3,Math.floor(p)),u=p-i,a=st[i],b=st[i+1];return [0,1,2].map(k=>Math.round(255*(a[k]+(b[k]-a[k])*u)));}
-const tofOff=document.createElement('canvas');tofOff.width=80;tofOff.height=60;
+const tofOff=document.createElement('canvas');
 async function pollTof(){
   try{const d=await getj('/sim/tof'),c=$('tof'),g=c.getContext('2d');
     if(!d.cm){g.fillStyle='#000';g.fillRect(0,0,c.width,c.height);g.fillStyle='#ff3b30';g.font='14px system-ui';g.fillText('ToF camera offline',90,120);$('tofNote').textContent='offline';}
-    else{const og=tofOff.getContext('2d'),img=og.createImageData(80,60);let mn=1e9;
-      for(let i=0;i<4800;i++){const v=d.cm[i],rgb=depthRGB(v);img.data[i*4]=rgb[0];img.data[i*4+1]=rgb[1];img.data[i*4+2]=rgb[2];img.data[i*4+3]=255;if(v>0&&v<mn)mn=v;}
+    else{if(tofOff.width!==d.w||tofOff.height!==d.h){tofOff.width=d.w;tofOff.height=d.h;}
+      const og=tofOff.getContext('2d'),img=og.createImageData(d.w,d.h);let mn=1e9;
+      for(let i=0;i<d.w*d.h;i++){const v=d.cm[i],rgb=depthRGB(v);img.data[i*4]=rgb[0];img.data[i*4+1]=rgb[1];img.data[i*4+2]=rgb[2];img.data[i*4+3]=255;if(v>0&&v<mn)mn=v;}
       og.putImageData(img,0,0);g.imageSmoothingEnabled=false;g.drawImage(tofOff,0,0,c.width,c.height);
       /* centre column range */
-      let near=1e9;for(let r=20;r<45;r++)for(let col=34;col<46;col++){const v=d.cm[r*80+col];if(v>0&&v<near)near=v;}
+      let near=1e9;for(let r=Math.round(d.h/3);r<Math.round(d.h*.75);r++)for(let col=Math.round(d.w*.42);col<Math.round(d.w*.58);col++){const v=d.cm[r*d.w+col];if(v>0&&v<near)near=v;}
       $('tofNote').textContent=near<1e9?`centre ${near} cm, nearest ${mn} cm`:'no return in the centre';}
   }catch(e){}
   setTimeout(pollTof,250);
@@ -323,7 +382,7 @@ function buildJointTable(){
 function updateTable(){
   if(!tableBuilt)buildJointTable();
   V.legs.forEach((l,li)=>{
-    $('ls'+li).textContent=(l.link_down?' link down':l.aborted?' ABORTED':!l.homed?' not homed':l.swing?' swing':l.planted?' planted':' in air');
+    $('ls'+li).textContent=(l.link_down?' link down':l.aborted?' ABORTED':!l.homed?' not homed':l.stub?' STUBBED on a ledge':l.swing?' swing':l.planted?' planted':' in air')+(l.stubs?'   stubs so far: '+l.stubs:'');
     l.joints.forEach((j,ji)=>{const id=li+'_'+ji;
       $('t'+id).textContent=j.target.toFixed(1);$('e'+id).textContent=j.angle.toFixed(1);$('p'+id).textContent=j.phys.toFixed(1);
       $('d'+id).innerHTML=bar(j.duty,-1,1,j.sat_s>0.3?'#ff3b30':'#4aa3ff',true)+` ${(j.duty*100).toFixed(0)}%`;
@@ -395,15 +454,49 @@ async function pollFaults(){
   setTimeout(pollFaults,700);
 }
 
+
+/* ---------------- ToF ground profile ---------------- */
+const FHC={safe:'good',unknown:'amber',rough:'amber',slope:'amber',edge:'bad',step_up:'amber',swing_blocked:'bad',drop:'bad',occluded:'amber'};
+function drawProfile(){
+  const c=$('scProf'),g=c.getContext('2d'),W=c.width,H=c.height;g.fillStyle='#0c0c0f';g.fillRect(0,0,W,H);
+  if(!V)return;const T=V.tof_terrain,m={l:44,r:10,t:14,b:22},pw=W-m.l-m.r,ph=H-m.t-m.b;
+  const vals=[];(T.truth||[]).forEach(p=>vals.push(p[1]));(T.profile||[]).forEach(p=>{if(p[1]!==null)vals.push(p[1]);});
+  const lo=Math.min(-8,...vals)-1,hi=Math.max(16,...vals)+1,X=d=>m.l+(d-10)/90*pw,Y=h=>m.t+(1-(h-lo)/(hi-lo))*ph;
+  g.font='11px system-ui';g.lineWidth=1;
+  for(let h=Math.ceil(lo/5)*5;h<=hi;h+=5){g.strokeStyle=h===0?'#3a3a44':'#1b1b22';g.beginPath();g.moveTo(m.l,Y(h));g.lineTo(W-m.r,Y(h));g.stroke();g.fillStyle='#55555e';g.fillText(h+' cm',4,Y(h)+4);}
+  for(let d=10;d<=100;d+=10){g.fillStyle='#55555e';g.fillText(d,X(d)-6,H-6);}
+  if(!T.near){g.fillStyle='#8b8b95';g.font='13px system-ui';g.fillText('No terrain within the camera range. Place terrain ahead of the robot.',m.l+10,H/2);return;}
+  if(T.truth){g.strokeStyle='#8b8b95';g.lineWidth=2;g.beginPath();T.truth.forEach((p,i)=>i?g.lineTo(X(p[0]),Y(p[1])):g.moveTo(X(p[0]),Y(p[1])));g.stroke();}
+  if(T.profile){g.strokeStyle='#f0a020';g.fillStyle='#f0a020';g.lineWidth=2;g.beginPath();let first=true;
+    T.profile.forEach(p=>{if(p[1]===null){first=true;return;}first?g.moveTo(X(p[0]),Y(p[1])):g.lineTo(X(p[0]),Y(p[1]));first=false;});g.stroke();
+    T.profile.forEach(p=>{if(p[1]!==null){g.beginPath();g.arc(X(p[0]),Y(p[1]),3.5,0,7);g.fill();}});}
+  if(T.step){const x=X(T.step.dist);g.strokeStyle='#ff3b30';g.setLineDash([5,4]);g.beginPath();g.moveTo(x,m.t);g.lineTo(x,H-m.b);g.stroke();g.setLineDash([]);
+    g.fillStyle='#ff6b60';g.font='bold 12px system-ui';g.fillText((T.step.delta>0?'ledge up ':'drop ')+Math.abs(T.step.delta).toFixed(1)+' cm at '+T.step.dist.toFixed(0)+' cm',Math.min(x+6,W-170),m.t+12);}
+  if(!T.assist){g.fillStyle='#ff9a3c';g.font='bold 12px system-ui';g.fillText('Terrain assist is off: the gait is blind (turn it on in the header)',m.l+8,H-m.b-8);}
+}
+function updateTerrainChips(){
+  const T=V.tof_terrain,names=['FL','FR','RR','RL'],tot=V.legs.reduce((a,l)=>a+l.stubs,0);
+  let h=[chip(T.assist?'assist ON':'assist off',T.assist?'good':'')];
+  if(T.assist&&T.near){h.push(chip(`state ${V.terrain.state} stride ${V.terrain.stride}%`,V.terrain.state==='blocked'?'bad':V.terrain.state==='clear'?'good':'amber'));
+    h.push(chip(`swing ${T.gait_swing_cm.toFixed(1)} cm`,T.gait_swing_cm>5.5?'amber':''));
+    h.push(chip('level dz '+T.level_dz.map(v=>(v>0?'+':'')+v.toFixed(1)).join(' ')+' cm',T.level_dz.some(v=>v)?'amber':''));
+    if(T.slope_deg!==null)h.push(chip(`slope ${T.slope_deg.toFixed(1)}\u00b0 rough ${T.rough_cm.toFixed(1)} cm`));
+    h.push(...T.feet.map((f,i)=>chip(names[i]+' '+f,FHC[f]||'')));}
+  h.push(chip('stubs '+tot,tot?'bad':''));
+  $('terrChips').innerHTML=h.join('');
+  $('profNote').textContent=T.near?(T.step?`ledge ${T.step.delta.toFixed(1)} cm at ${T.step.dist.toFixed(0)} cm`:'ground ahead'):'';
+}
+
 /* ---------------- main loop ---------------- */
 $('legLegend').innerHTML=NAMES.map((n,i)=>`<span style="--c:${LEGC[i]}">${n}</span>`).join('')+'<span style="--c:#ff3b30">R = reverse flag does not match hardware</span><span style="--c:#4ade80">filled foot = planted</span>';
 async function pollViz(){
   try{V=await getj('/sim/viz');connected=true;$('conn').textContent='connected';$('conn').className='chip good';
-    updateChips();updateTable();}
+    if(V.terrain_ver!==terrVer){terrVer=V.terrain_ver;syncTerrain();}
+    updateChips();updateTable();updateTerrainChips();}
   catch(e){connected=false;$('conn').textContent='disconnected';$('conn').className='chip bad';}
   setTimeout(pollViz,100);
 }
-function frame(){drawView();drawMap();requestAnimationFrame(frame);}
+function frame(){drawView();drawMap();drawProfile();requestAnimationFrame(frame);}
 pollViz();pollTof();pollScope();pollFaults();requestAnimationFrame(frame);
 </script>
 </body>
