@@ -1,0 +1,34 @@
+name: Build Pico firmware UF2
+
+# Runs only when you push a tag like pico-v1.0, when Code/Pico changes on main
+# (build check only), or by hand. It never commits to the repo, so it cannot
+# cause push conflicts with your local work.
+on:
+  push:
+    branches: [main]
+    paths: ["Code/Pico/**", ".github/workflows/build-pico-uf2.yml"]
+    tags: ["pico-v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write   # needed only to attach the UF2 to a release
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build UF2
+        run: bash Code/Pico/firmware/build.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: apex_pico_firmware
+          path: Code/Pico/firmware/out/apex_pico_firmware.uf2
+      - name: Attach to release (tags only)
+        if: startsWith(github.ref, 'refs/tags/pico-v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${{ github.ref_name }}" Code/Pico/firmware/out/apex_pico_firmware.uf2 \
+            --title "Pico firmware ${{ github.ref_name }}" \
+            --notes "Flash apex_pico_firmware.uf2 to each Pico 2, then add leg_config.py. See Code/Pico/README_UF2.md."

@@ -18,7 +18,20 @@ from touchdown_learn import TouchdownLearner
 # so the UART wiring order stops mattering. But two boards sharing a value, or one
 # set to the wrong corner, produces a wrong gait phase and the robot falls over.
 # The Pi logs the map it detects -- check it before any powered walking.
-LEG_ID = 0
+# Per-board values live in leg_config.py on the Pico's own filesystem (see
+# README_UF2.md), so the same firmware image runs on every leg. If that file is
+# missing or invalid, the board halts with the motors off instead of guessing.
+try:
+    import leg_config as _cfg
+    LEG_ID = int(_cfg.LEG_ID)
+    if LEG_ID not in (0, 1, 2, 3):
+        raise ValueError("LEG_ID must be 0, 1, 2 or 3")
+except Exception as _e:
+    import time as _t
+    while True:
+        print("NO VALID leg_config.py on this Pico:", _e)
+        print("Create leg_config.py containing: LEG_ID = 0   (0=FL 1=FR 2=RR 3=RL)")
+        _t.sleep(2)
 # ==============================================================================
 
 # ==============================================================================
@@ -34,7 +47,7 @@ LEG_ID = 0
 # script from Thonny resets the board about two seconds later. Set this to False
 # for bench sessions where you want to stay in the REPL; set it back to True
 # before the robot carries its own weight.
-ENABLE_WATCHDOG = True
+ENABLE_WATCHDOG = getattr(_cfg, "ENABLE_WATCHDOG", True)   # leg_config.py may set False for bench work
 WATCHDOG_MS = 2000          # inside the watchdog's range on RP2350 (and RP2040)
 
 # Pi-link timeout. The Pi sends a 2-byte heartbeat (HEARTBEAT_MARKER) every
@@ -224,7 +237,7 @@ VBAT_DIVIDER = 10.0 / 40.0      # R_bottom / (R_top + R_bottom)
 # Multiplier for resistor tolerance and vref error. Set it from a multimeter
 # reading of the pack: VBAT_CAL = meter volts / reported volts. Per Pico, since
 # each divider has its own resistors.
-VBAT_CAL = 1.0
+VBAT_CAL = getattr(_cfg, "VBAT_CAL", 1.0)   # per-Pico, set in leg_config.py
 # Below this the channel counts as grounded (no divider on this ADC) or the pack
 # as disconnected, and nothing is sent. Well under a flat 3S pack (~9 V).
 VBAT_PRESENT_V = 5.0
