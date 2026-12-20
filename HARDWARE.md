@@ -468,6 +468,8 @@ In the **container**: `apt install -y libpulse0 pulseaudio-utils`. Check with
 The MAC is not in the repo: `pi5_main` reads `APEX_SPEAKER_MAC` from
 `Code/Pi5/.env`, which is gitignored. Copy `Code/Pi5/.env.example` to `.env`
 next to `pi5_main.py` and fill it in.
+The optional game controller uses the same file: set `APEX_GAMEPAD_MAC` (see the README's
+*Game controller* section).
 
 ---
 

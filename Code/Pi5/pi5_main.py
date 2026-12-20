@@ -18,12 +18,13 @@
 #
 # Game controller (Gamesir T1d, run gamepad_node.py next to this file):
 #
-#   Hold L1 or L2       deadman (either left shoulder input): heartbeats only while held
+#   Hold left trigger   deadman (L2): heartbeats only while held
 #   Left stick up       walk (released: march in place)
-#   Left stick X        steering
-#   A / X               Go / Stand (deadman held)
-#   B                   stop moving: sends Stand, which while walking settles and stops
-#   Hold R2 + D-pad     home one leg: up FL, right FR, down RR, left RL
+#   Left stick angle    steering: up 0, right +90, left -90, curved (gentle near up); the bottom half of the
+#                       stick does nothing (a 15 degree margin below the horizontal)
+#   Right trigger       Go (deadman held)
+#   B                   Stand (no deadman needed): stands up, or stops and holds if walking
+#   Hold R1 + D-pad     home one leg: up FL, right FR, down RR, left RL
 #   Hold C1 + C2 1.5 s  Stop (cuts torque, the legs sag)
 #
 # Releasing the deadman or losing Bluetooth switches to march in place at once and

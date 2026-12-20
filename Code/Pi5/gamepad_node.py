@@ -4,15 +4,14 @@ Publishes the same ROS 2 topics the dashboard uses for commands, plus its own li
 status on /apex/gamepad/connected (Bool, about 1 Hz), which pi5_main.py shows as the
 optional 'Game controller' subsystem on the OLED and in the apps.
 
-    L1 or L2 (hold)      deadman (either left shoulder input): heartbeats go out only
-                         while it is held
+    left trigger (hold)  deadman (L2): heartbeats go out only while it is held
     left stick up        walk (released: march in place)
-    left stick X         steering, +-90 degrees
-    A                    Go          (deadman held)
-    X                    Stand       (deadman held)
-    B                    stop moving: sends Stand, which while walking settles and
-                         stops (always available)
-    R2 held + D-pad      home one leg: up FL, right FR, down RR, left RL
+    left stick angle     steering: straight up 0, right +90, left -90 (the angle
+                         of the stick from vertical, not its X value)
+    right trigger (R2)   Go          (deadman held)
+    B                    Stand (always works, no deadman needed): stands up from rest,
+                         or stops and holds the stand pose if walking
+    R1 held + D-pad      home one leg: up FL, right FR, down RR, left RL
     C1 + C2 held 1.5 s   Stop: cuts holding torque, the legs sag
 
 Releasing the deadman or losing Bluetooth switches the robot to march in place
@@ -26,6 +25,7 @@ which physical control is which. Run with --dry-run to print the commands withou
 the Pi 4).
 """
 import argparse
+import math
 import time
 
 from gamesir_t1d import T1d
@@ -38,6 +38,33 @@ STOP_HOLD_S = 1.5
 WALK_ON = 0.5           # left stick up past this walks
 WALK_OFF = 0.3          # and below this it marches in place again
 MAX_DIR_DEG = 90
+STEER_MIN = 0.15        # stick must be pushed this far (0..1) before it steers
+STEER_EXPO = 0.6        # 0 = linear, 1 = fully cubic: small stick angles steer gently, large ones steer hard
+SIDE_MARGIN_DEG = 15.0  # steering stays at +-90 this far below the horizontal; lower than that is 0
+UNUSED_BUTTONS = {"A", "X", "Y", "L1", "MENU"}   # printed as 'not mapped' so silence is not a mystery
+
+
+def steer_deg(lx, ly):
+    """Steering from the ANGLE of the left stick (compass style).
+
+    Straight up is 0, up-right 45 deg is +45, straight right is +90. The
+    bottom half of the stick does nothing: steering holds the +-90 limit for
+    a small margin (SIDE_MARGIN_DEG) just below the horizontal, so a
+    slightly sagging thumb at full right or left still gives 90, and below
+    that it returns 0 (no steering)."""
+    if math.hypot(lx, ly) < STEER_MIN:
+        return 0
+    ang = math.degrees(math.atan2(lx, ly))       # -180..180, 0 = straight up
+    side = 1 if ang >= 0 else -1
+    mag = abs(ang)
+    if mag <= MAX_DIR_DEG:
+        x = mag / MAX_DIR_DEG
+        out = MAX_DIR_DEG * (STEER_EXPO * x ** 3 + (1.0 - STEER_EXPO) * x)
+    elif mag <= MAX_DIR_DEG + SIDE_MARGIN_DEG:
+        out = MAX_DIR_DEG
+    else:
+        out = 0                                  # bottom of the stick: no steering
+    return int(round(side * out))
 HOME_BY_HAT = {"up": 0, "right": 1, "down": 2, "left": 3}   # leg ids in LEG_ORDER
 LEG_NAMES = {0: "Front-Left", 1: "Front-Right", 2: "Rear-Right", 3: "Rear-Left"}
 
@@ -48,8 +75,7 @@ class PrintOut:
     def direction(self, deg): print(f"cmd_dir {deg}")
     def manual_hold(self, on): print(f"manual_hold {on}")
     def go(self): print("GO")
-    def stand(self): print("STAND (X: stand up, or settle if walking)")
-    def settle(self): print("STAND sent by B: stop moving, settle to stand")
+    def stand(self): print("STAND (B)")
     def stop(self): print("STOP (torque cut)")
     def home(self, leg): print(f"HOME leg {leg} ({LEG_NAMES[leg]})")
 
@@ -88,7 +114,6 @@ class RosOut:
     def manual_hold(self, on): self._b(self.hold, on)
     def go(self): self._b(self.go_p, True)
     def stand(self): self._b(self.stand_p, True)
-    def settle(self): self._b(self.stand_p, True)
     def stop(self): self._b(self.stop_p, True)
 
     def home(self, leg):
@@ -127,7 +152,7 @@ def main():
     stop_fired = False
 
     print("gamepad_node running" + (" (dry run)" if args.dry_run else "")
-          + ". Hold L1 or L2 to drive.")
+          + ". Hold the left trigger (L2) to drive.")
     try:
         while True:
             now = time.monotonic()
@@ -139,7 +164,7 @@ def main():
             if connected != last_link or now - last_link_t >= LINK_S:
                 out.link(connected)
                 last_link, last_link_t = connected, now
-            deadman = connected and ("L1" in btn or "L2" in btn)
+            deadman = connected and "L2" in btn
 
             if args.debug:
                 dbg = (connected, tuple(sorted(btn)), s["hat"],
@@ -182,23 +207,25 @@ def main():
                         walking = want_walk
                         out.manual_hold(not walking)
 
-                    deg = int(round(s["lx"] * MAX_DIR_DEG))
+                    deg = steer_deg(s["lx"], s["ly"])
                     if deg != last_deg and now - last_dir >= DIR_S:
                         out.direction(deg)
                         last_deg, last_dir = deg, now
 
-                    if pressed("A"):
+                    if pressed("R2"):
                         out.go()
-                    if pressed("X"):
-                        out.stand()
 
-                # B always works while connected.
+                for name in sorted(btn - prev_btn):
+                    if name in UNUSED_BUTTONS:
+                        print(f"{name}: not mapped")
+
+                # B (Stand) always works while connected.
                 if pressed("B"):
-                    out.settle()
+                    out.stand()
 
-                # Homing: R2 held plus a fresh D-pad press.
+                # Homing: R1 held plus a fresh D-pad press.
                 hat = s["hat"]
-                if "R2" in btn and hat and hat != prev_hat and hat in HOME_BY_HAT:
+                if "R1" in btn and hat and hat != prev_hat and hat in HOME_BY_HAT:
                     out.home(HOME_BY_HAT[hat])
 
                 # Stop: C1 and C2 together for STOP_HOLD_S, once per press.

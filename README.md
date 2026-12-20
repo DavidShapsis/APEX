@@ -118,16 +118,15 @@ A Gamesir T1d Bluetooth controller can drive the robot instead of the dashboard.
 
 | Control | Action |
 |---|---|
-| Hold **L1** or **L2** | Deadman (either left shoulder input). Heartbeats go out only while it is held |
+| Hold **left trigger** (L2) | Deadman. Heartbeats go out only while it is held |
 | Left stick up | Walk (released: march in place) |
-| Left stick X | Steering, -90 to +90 |
-| **A** | Go (deadman held) |
-| **X** | Stand (deadman held) |
-| **B** | Stop moving: sends Stand, which while walking settles and stops (works without the deadman) |
-| Hold **R2**, press D-pad up / right / down / left | Home Front-Left / Front-Right / Rear-Right / Rear-Left |
+| Left stick angle | Steering, compass style: straight up 0, right +90, left -90, with a response curve (small angles steer gently, large angles steer hard; up-right gives about +25). The bottom half of the stick does nothing: steering holds +90 / -90 for a 15 degree margin below the horizontal, and is 0 below that |
+| **Right trigger** (R2) | Go (deadman held) |
+| **B** | Stand. Works without the deadman: stands up from rest, or stops and holds the stand pose if walking |
+| Hold **R1**, press D-pad up / right / down / left | Home Front-Left / Front-Right / Rear-Right / Rear-Left |
 | Hold **C1** and **C2** for 1.5 s | Stop: cuts holding torque, the legs sag |
 
-Menu and the right stick are unused. Engaging the deadman starts the robot marching in place, so Go never walks forward until the stick is pushed up.
+Menu, A, X, Y, L1 and the right stick are unused. Engaging the deadman starts the robot marching in place, so Go never walks forward until the stick is pushed up.
 
 **Safety.** The deadman is the existing client-link watchdog: while the robot walks in manual mode and no heartbeat has arrived for 3 s (`CLIENT_TIMEOUT_S`), it settles to the stand pose. Letting go of the deadman, or the controller disconnecting, stops the heartbeats and triggers that. The node also switches the robot to march in place at the same moment, so it stops advancing immediately instead of walking on for those 3 s. A dashboard or app left open sends heartbeats of its own and defeats this, so close them when testing the deadman. The robot refuses to home while standing or walking, as with the dashboard. Stop does not replace the hardware e-stops.
 
@@ -143,7 +142,7 @@ Menu and the right stick are unused. Engaging the deadman starts the robot march
 - Do **not** pair it in `bluetoothctl`. In this mode it advertises only a vendor service (`0x8650`), no standard gamepad (HID) service, so Linux never creates a joystick device and a pairing attempt is cancelled. `gamesir_t1d.py` connects directly over BLE with `bleak` and reads the state packets instead.
 - The controller sends a packet only when something changes, so a quiet controller is normal. Link health comes from the connection state, never from packet age. Any disconnect zeroes every input.
 - State packets are 20 bytes on characteristic `0x8651`, header `a1 c5 80`: four 10-bit axes packed into bytes 2 to 6 (left X, left Y, right X, right Y, centre 512), byte 7 left trigger and byte 8 right trigger (analog, but they jump from 0 to full almost at once, so they are treated as buttons), bytes 9 and 10 buttons (A `0x01`, B `0x02`, X `0x08`, Y `0x10`, L1 `0x40`, R1 `0x80`, Menu `0x04` in byte 9; C1 `0x04` and C2 `0x08` in byte 10), and the D-pad as a hat value in the low nibble of byte 11 (1 up, 3 right, 5 down, 7 left). The 16-byte `0x8655` packets look random and are ignored.
-- **Status:** on a Raspberry Pi 4 in `--dry-run` mode, with a real controller, every mapping above was confirmed (deadman, steering, walk, Go, Stand, B, all four homing chords, and the 1.5 s Stop). Publishing to the robot's ROS topics, and running `bleak` inside the ROS Docker container (it needs the host's D-Bus socket mounted), are not yet tested on the Pi 5. The status bit was checked with a stubbed controller and by compiling and logic tests only; the iOS changes were not built in Xcode, and the Windows app was not launched. Test with the robot supported until they are.
+- **Status:** on a Raspberry Pi 4 in `--dry-run` mode, with a real controller, the earlier mapping was confirmed there. The current mapping (left trigger deadman, right trigger Go, R1 homing chord, angle-based steering) has only been tested against a simulated controller so far, so re-check it on the real pad. Publishing to the robot's ROS topics, and running `bleak` inside the ROS Docker container (it needs the host's D-Bus socket mounted), are not yet tested on the Pi 5. The status bit was checked with a stubbed controller and by compiling and logic tests only; the iOS changes were not built in Xcode, and the Windows app was not launched. Test with the robot supported until they are.
 
 </details>
 
