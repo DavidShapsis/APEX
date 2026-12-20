@@ -202,6 +202,9 @@ it.
 <a id="resolved-2026-11-29-safety-fixes"></a>
 ## RESOLVED — 2026-11-29 safety fixes
 
+<details>
+<summary>Details (click to expand)</summary>
+
 Found in a full review and reproduced in `system_sim.py`, which runs the real
 `pico_main.py` four times and the real `PiQuadrupedController` against simulated
 UARTs, motors and encoders. Every "before" below is the original code in that
@@ -275,6 +278,8 @@ Notes:
 - **R65: do not populate** (see HARDWARE.md). It would join the second Pico's 3V3
   output to the shared 3V3 net the first Pico already feeds.
 
+</details>
+
 ---
 
 <a id="todo-fea-knee-stall"></a>
@@ -304,6 +309,9 @@ it needs its own case. Not run here (no Ansys licence); this is the spec.
 
 <a id="resolved-receiving-a-gait-frame-froze-the-gait-the-robot-would-not-walk"></a>
 ## RESOLVED — receiving a gait frame froze the gait (the robot would not walk)
+
+<details>
+<summary>Details (click to expand)</summary>
 
 **The worst defect found so far. It stopped the robot walking at all, silently.**
 Needs a Pico reflash *and* the Pi-side change.
@@ -367,10 +375,15 @@ end marker re-synced the clock; not harmless once re-syncs are 5 s apart. It now
 advances by exactly `STEP_TICK_MS`, snapping forward only if it has fallen more
 than a full tick behind.
 
+</details>
+
 ---
 
 <a id="resolved-pressing-go-yanked-three-planted-feet-sideways"></a>
 ## RESOLVED — pressing Go yanked three planted feet sideways
+
+<details>
+<summary>Details (click to expand)</summary>
 
 `engage_walking()` ramped every leg from the stand pose to `all_angles[0]`, then
 started the cyclic walk. But `_gait_serial_worker` rotates each leg's buffer by
@@ -401,10 +414,15 @@ first walking command every single time.
 ramp targets that. Verified: worst residual jump 0.00°, and the first cyclic tick
 is 9.26° — inside budget.
 
+</details>
+
 ---
 
 <a id="resolved-the-pico-threw-away-every-stand-and-go-ramp-robot-could-not-stand"></a>
 ## RESOLVED — the Pico threw away every Stand and Go ramp (robot could not stand)
+
+<details>
+<summary>Details (click to expand)</summary>
 
 **This one stopped the robot working at all, and needs a Pico reflash to fix.**
 
@@ -438,10 +456,15 @@ believing an oversized frame was sent, and `request_stand` / `engage_walking` /
 regardless. Verified by replaying the real wire bytes through a copy of the
 Pico's parser: the 41-frame ramp is accepted and ends holding the stand pose.
 
+</details>
+
 ---
 
 <a id="resolved-every-gait-re-send-teleported-the-feet-25-6-17-6-cm-full-duty"></a>
 ## RESOLVED — every gait re-send teleported the feet (25.6° / 17.6 cm, full duty)
+
+<details>
+<summary>Details (click to expand)</summary>
 
 Also needs the Pico reflash. The Pi rebuilds and re-sends the entire gait
 whenever the steering command moves >5°, the IMU tilt moves >1.5°, or the
@@ -479,10 +502,15 @@ Note this is also *safer* for phase than the old behavior. Previously, if one
 leg missed a frame, the three that received it reset to 0 while the fourth kept
 counting — a real desync. Now a leg that misses a frame simply keeps its place.
 
+</details>
+
 ---
 
 <a id="resolved-stand-while-walking-commanded-a-68-6-cm-lurch"></a>
 ## RESOLVED — STAND while walking commanded a 68.6 cm lurch
+
+<details>
+<summary>Details (click to expand)</summary>
 
 Found during a full-codebase review, not previously exercised. `request_stand()`
 always ramped from `HOME_POSE`, and **nothing anywhere refused it while the robot
@@ -515,10 +543,15 @@ stops the walk and holds the stance powered. The dashboard says so.
 Not a full fix for the missing zero-velocity state (see "No stop command
 mid-turn" below) — there is still no "keep walking forward at 0 speed".
 
+</details>
+
 ---
 
 <a id="resolved-one-inversekinematics-shared-across-threads-returned-wrong-angles"></a>
 ## RESOLVED — one InverseKinematics shared across threads returned wrong angles
+
+<details>
+<summary>Details (click to expand)</summary>
 
 `calculate()` stored its answer on the engine (`self.roll/pitch/knee`) and
 returned `self`, so the caller read the angles off shared mutable state *after*
@@ -543,6 +576,8 @@ call sites needed no edit. Re-measured after the fix: **0 of 40000 corrupted.**
 Related and also fixed: `request_stand()` and `engage_walking()` were writing
 `self.standing` / `self.walking_enabled` without holding `serial_lock`, while
 `publish_homing_status()` reads them under it.
+
+</details>
 
 ---
 
@@ -569,6 +604,9 @@ thing for a different reason.
 <a id="not-a-defect-stance-y-quantisation"></a>
 ## Not a defect: stance y quantisation
 
+<details>
+<summary>Details (click to expand)</summary>
+
 Recorded because it looks like one. `GaitPath.generate_path` rounds each
 coordinate to 2 dp, so consecutive stance steps differ by −0.66 or −0.67 cm
 rather than a constant −0.667. (Those are the 20-step gait's figures; at 26 steps
@@ -576,6 +614,8 @@ a stance step is 10 cm / 21 ≈ 0.48 cm, rounded the same way.) The underlying f
 (verified: unrounded deltas are a single value); the variation is 0.005 cm of
 rounding, 0.05 mm at the foot. The elliptical-stance scrub the design
 deliberately rejects is 0.85 cm/tick — **170× larger**. Nothing to do here.
+
+</details>
 
 ---
 

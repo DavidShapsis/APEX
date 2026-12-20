@@ -34,6 +34,7 @@ Code/
 │   ├── dashboard_preview.py   dashboard mock, no hardware
 │   ├── boot_display.py        optional status OLED
 │   ├── audio.py               speaker alerts (+ *.wav sounds)
+│   ├── apex_diag.py           Menu-driven hardware diagnostic (see README)
 │   ├── gamepad_node.py        Gamesir T1d game controller to the dashboard's ROS topics (see README)
 │   ├── gamesir_t1d.py         BLE reader and packet decoder for the T1d
 │   ├── .env.example           template for the gitignored .env (speaker and game controller MACs)

@@ -62,7 +62,10 @@ For the full, up-to-date bill of materials, see the [APEX BOM on Google Sheets](
 > Full setup instructions are a work in progress.
  
 ### Pi 5 Requirements
- 
+
+<details>
+<summary>Details (click to expand)</summary>
+
 ```bash
 pip install -r Code/Pi5/requirements.txt
 ```
@@ -73,16 +76,27 @@ ROS 2 (Humble or later) is a separate apt install, needed only for `pi5_main.py`
 - **Missing hardware is OK:** a dead IMU, GPS, compass, camera, power monitor or speaker won't stop the boot. It shows as FAIL in the boot log and on the OLED, and the dashboard shows an amber "running degraded" banner.
 - **Private settings:** copy `Code/Pi5/.env.example` to `Code/Pi5/.env` and fill it in (the Bluetooth speaker's MAC and the game controller's MAC). `.env` is gitignored.
 - **Wiring and `/boot/firmware/config.txt`:** every I2C bus, UART and header pin is in [HARDWARE.md](HARDWARE.md).
- 
+
+</details>
+
+---
+
 ### Running the single-leg test
- 
+
+<details>
+<summary>Details (click to expand)</summary>
+
 ```bash
 cd Code/Pi5
 python3 single_leg_test.py
 ```
  
 Then open `http://<pi-ip>:5000` in a browser for the control panel and live camera feed. Nothing moves until you place the leg in the home pose by hand (roll 90°, pitch 0°, knee 180°) and press **HOME**, then **START**, which ramps it into the gait. **RELAX** cuts motor drive without losing the home position.
- 
+
+</details>
+
+---
+
 ### Running full production
  
 ```bash
@@ -92,8 +106,13 @@ python3 pi5_main.py
 ```
 
 On the robot this runs inside a ROS 2 Docker container (privileged, host networking) with a Python venv for the pip packages. Stop it with Ctrl+C or `pkill -f pi5_main`; either way it shuts down cleanly: a walking robot is settled to the stand pose and held there, and the OLED shows "stopped". If the process dies without cleaning up (`kill -9`, a crash, a pulled cable), each Pico notices the missing heartbeat within 1 s and stops walking.
- 
+
+---
+
 ### Game controller (optional)
+
+<details>
+<summary>Details (click to expand)</summary>
 
 A Gamesir T1d Bluetooth controller can drive the robot instead of the dashboard. It is a separate ROS 2 node, `Code/Pi5/gamepad_node.py`, that publishes the same command topics the dashboard does, so `pi5_main.py` has no controller-specific command code. The one addition is the link status: the node also publishes `/apex/gamepad/connected` (Bool, about once a second), which `pi5_main.py` shows as a **Game controller** entry next to IMU, GPS and the other subsystems (see below).
 
@@ -126,10 +145,29 @@ Menu and the right stick are unused. Engaging the deadman starts the robot march
 - State packets are 20 bytes on characteristic `0x8651`, header `a1 c5 80`: four 10-bit axes packed into bytes 2 to 6 (left X, left Y, right X, right Y, centre 512), byte 7 left trigger and byte 8 right trigger (analog, but they jump from 0 to full almost at once, so they are treated as buttons), bytes 9 and 10 buttons (A `0x01`, B `0x02`, X `0x08`, Y `0x10`, L1 `0x40`, R1 `0x80`, Menu `0x04` in byte 9; C1 `0x04` and C2 `0x08` in byte 10), and the D-pad as a hat value in the low nibble of byte 11 (1 up, 3 right, 5 down, 7 left). The 16-byte `0x8655` packets look random and are ignored.
 - **Status:** on a Raspberry Pi 4 in `--dry-run` mode, with a real controller, every mapping above was confirmed (deadman, steering, walk, Go, Stand, B, all four homing chords, and the 1.5 s Stop). Publishing to the robot's ROS topics, and running `bleak` inside the ROS Docker container (it needs the host's D-Bus socket mounted), are not yet tested on the Pi 5. The status bit was checked with a stubbed controller and by compiling and logic tests only; the iOS changes were not built in Xcode, and the Windows app was not launched. Test with the robot supported until they are.
 
+</details>
+
+---
+
+### Hardware diagnostic tool
+
+<details>
+<summary>Details (click to expand)</summary>
+
+`python3 Code/Pi5/apex_diag.py` is a menu-driven terminal check for the whole robot. A summary table (PASS, WARN, FAIL, SKIP) stays at the top; type a number to run one check and see its full detail underneath (for example 4 for the IMU, then 5 for the accelerometer). `a` runs every non-interactive check, `v N` re-shows a stored detail, `s` saves a text report to `Code/Pi5/diag_out/`, and `--all` prints the whole report without the menu. The checks cover the Pi (temperature, throttling), packages and config, I2C scan, IMU (orientation, accelerometer, gyro, magnetometer, tilt sign test), compass (and a rotation test), GPS, the INA226 5 V rail, the four leg Picos, both cameras, the speaker, the game controller and the running robot's dashboard.
+
+It never moves a motor and only listens to the Picos. Most checks need exclusive use of a bus or port, so they are skipped while `pi5_main.py` is running (`--force` overrides this and can disturb a running robot). Status: logic tested against simulated GPS and Pico serial streams and with missing hardware; not yet run on the real robot, so treat the thresholds (for example the 5 V rail limits) as starting points.
+
+</details>
+
+---
+
 ### Pico Firmware
  
 The leg controllers are Raspberry Pi Pico 2 boards (RP2350). Flash each one with the MicroPython build for the Pico 2, then copy the contents of `Code/Pico/` to the Pico filesystem. The main loop starts automatically on boot. **The legs do not move on their own** -- each Pico just holds its power-on position under light PID until it's homed. From the web dashboard: home each leg individually, then **Stand**, then **Go**. A **Stop** control cuts motor power without losing homing. Home is only accepted while the robot is stopped, and a Pico refuses all motion until it has been homed since it last powered up.
- 
+
+---
+
 ### ⚠ Before powering the motors
  
 - **Re-flash all four Picos and update the Pi in the same session.** The Pi sends a heartbeat the firmware now requires, Stand ramps from the position each Pico reports, and the Pico refuses motion until homed, so old firmware with new Pi code (or the reverse) will not work. See the banners in `ENGINEERING_NOTES.md`.
@@ -208,6 +246,9 @@ APEX/
 
 ### Downloading the CAD files
 
+<details>
+<summary>Details (click to expand)</summary>
+
 The Fusion 360 files (`.f3z`, `.f3d`) are stored with [Git LFS](https://git-lfs.com). GitHub's **Code → Download ZIP** does not include LFS content, so it gives you tiny (~130 byte) placeholder files that Fusion cannot open. To get the real files, either:
 
 - **Clone with Git LFS:** install Git LFS, then
@@ -219,7 +260,9 @@ The Fusion 360 files (`.f3z`, `.f3d`) are stored with [Git LFS](https://git-lfs.
 
   If you already cloned without LFS, run `git lfs pull` inside the repo.
 - **Download a single file:** open the file on GitHub and click the download button.
- 
+
+</details>
+
 ---
  
 ## Contact
