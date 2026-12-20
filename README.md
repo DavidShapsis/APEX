@@ -71,7 +71,7 @@ ROS 2 (Humble or later) is a separate apt install, needed only for `pi5_main.py`
 
 - **Optional pieces:** obstacle avoidance (`onnxruntime` + the depth model) and the status OLED (`luma.oled`). If either is missing, everything else still runs.
 - **Missing hardware is OK:** a dead IMU, GPS, compass, camera, power monitor or speaker won't stop the boot. It shows as FAIL in the boot log and on the OLED, and the dashboard shows an amber "running degraded" banner.
-- **Private settings:** copy `Code/Pi5/.env.example` to `Code/Pi5/.env` and fill it in (currently the Bluetooth speaker's MAC). `.env` is gitignored.
+- **Private settings:** copy `Code/Pi5/.env.example` to `Code/Pi5/.env` and fill it in (the Bluetooth speaker's MAC and the game controller's MAC). `.env` is gitignored.
 - **Wiring and `/boot/firmware/config.txt`:** every I2C bus, UART and header pin is in [HARDWARE.md](HARDWARE.md).
  
 ### Running the single-leg test
@@ -93,6 +93,37 @@ python3 pi5_main.py
 
 On the robot this runs inside a ROS 2 Docker container (privileged, host networking) with a Python venv for the pip packages. Stop it with Ctrl+C or `pkill -f pi5_main`; either way it shuts down cleanly: a walking robot is settled to the stand pose and held there, and the OLED shows "stopped". If the process dies without cleaning up (`kill -9`, a crash, a pulled cable), each Pico notices the missing heartbeat within 1 s and stops walking.
  
+### Game controller (optional)
+
+A Gamesir T1d Bluetooth controller can drive the robot instead of the dashboard. It is a separate ROS 2 node, `Code/Pi5/gamepad_node.py`, that publishes the same topics the dashboard does, so `pi5_main.py` has no controller-specific code.
+
+| Control | Action |
+|---|---|
+| Hold **L1** or **L2** | Deadman (either left shoulder input). Heartbeats go out only while it is held |
+| Left stick up | Walk (released: march in place) |
+| Left stick X | Steering, -90 to +90 |
+| **A** | Go (deadman held) |
+| **X** | Stand (deadman held) |
+| **B** | Stop moving: sends Stand, which while walking settles and stops (works without the deadman) |
+| Hold **R2**, press D-pad up / right / down / left | Home Front-Left / Front-Right / Rear-Right / Rear-Left |
+| Hold **C1** and **C2** for 1.5 s | Stop: cuts holding torque, the legs sag |
+
+Menu and the right stick are unused. Engaging the deadman starts the robot marching in place, so Go never walks forward until the stick is pushed up.
+
+**Safety.** The deadman is the existing client-link watchdog: while the robot walks in manual mode and no heartbeat has arrived for 3 s (`CLIENT_TIMEOUT_S`), it settles to the stand pose. Letting go of the deadman, or the controller disconnecting, stops the heartbeats and triggers that. The node also switches the robot to march in place at the same moment, so it stops advancing immediately instead of walking on for those 3 s. A dashboard or app left open sends heartbeats of its own and defeats this, so close them when testing the deadman. The robot refuses to home while standing or walking, as with the dashboard. Stop does not replace the hardware e-stops.
+
+**Setup**
+1. Put the controller's Bluetooth LE address in `Code/Pi5/.env` as `APEX_GAMEPAD_MAC` (template in `.env.example`). Find it with `bluetoothctl scan on` while the controller is advertising (LED blinking).
+2. `pip install -r Code/Pi5/requirements.txt` installs `bleak`, the BLE library.
+3. Try it without ROS first: `python3 gamepad_node.py --dry-run` prints each command instead of publishing it. Add `--debug` to print every held button and stick change, which shows which physical control is which.
+4. Run it next to `pi5_main.py`: `python3 gamepad_node.py`.
+
+**Notes on the controller**
+- Do **not** pair it in `bluetoothctl`. In this mode it advertises only a vendor service (`0x8650`), no standard gamepad (HID) service, so Linux never creates a joystick device and a pairing attempt is cancelled. `gamesir_t1d.py` connects directly over BLE with `bleak` and reads the state packets instead.
+- The controller sends a packet only when something changes, so a quiet controller is normal. Link health comes from the connection state, never from packet age. Any disconnect zeroes every input.
+- State packets are 20 bytes on characteristic `0x8651`, header `a1 c5 80`: four 10-bit axes packed into bytes 2 to 6 (left X, left Y, right X, right Y, centre 512), byte 7 left trigger and byte 8 right trigger (analog, but they jump from 0 to full almost at once, so they are treated as buttons), bytes 9 and 10 buttons (A `0x01`, B `0x02`, X `0x08`, Y `0x10`, L1 `0x40`, R1 `0x80`, Menu `0x04` in byte 9; C1 `0x04` and C2 `0x08` in byte 10), and the D-pad as a hat value in the low nibble of byte 11 (1 up, 3 right, 5 down, 7 left). The 16-byte `0x8655` packets look random and are ignored.
+- **Status:** on a Raspberry Pi 4 in `--dry-run` mode, with a real controller, every mapping above was confirmed (deadman, steering, walk, Go, Stand, B, all four homing chords, and the 1.5 s Stop). Publishing to the robot's ROS topics, and running `bleak` inside the ROS Docker container (it needs the host's D-Bus socket mounted), are not yet tested on the Pi 5. Test with the robot supported until they are.
+
 ### Pico Firmware
  
 The leg controllers are Raspberry Pi Pico 2 boards (RP2350). Flash each one with the MicroPython build for the Pico 2, then copy the contents of `Code/Pico/` to the Pico filesystem. The main loop starts automatically on boot. **The legs do not move on their own** -- each Pico just holds its power-on position under light PID until it's homed. From the web dashboard: home each leg individually, then **Stand**, then **Go**. A **Stop** control cuts motor power without losing homing. Home is only accepted while the robot is stopped, and a Pico refuses all motion until it has been homed since it last powered up.

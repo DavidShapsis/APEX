@@ -1,3 +1,36 @@
+# =============================================================================
+# pi5_main.py: APEX main controller (ROS 2 node + control loop).
+#
+# Commands it accepts, all as ROS 2 topics. The web dashboard, the iOS and Windows
+# apps (all through stream_server.py) and the game controller (gamepad_node.py)
+# publish these same topics, so this file has no controller-specific code.
+#
+#   /apex/navigation/cmd_dir      Int32  steering, -90..90 degrees (+ is right)
+#   /apex/navigation/manual_hold  Bool   march in place, steering ignored
+#   /apex/navigation/nav_mode     Bool   autonomous GPS navigation on or off
+#   /apex/homing/cmd_home_leg     Int32  home one leg: 0 FL, 1 FR, 2 RR, 3 RL
+#   /apex/homing/cmd_stand        Bool   stand (while walking: settle and stop)
+#   /apex/homing/cmd_go           Bool   start walking
+#   /apex/homing/cmd_stop         Bool   cut holding torque (legs sag)
+#   /apex/client/heartbeat        Bool   "an operator is present"; with none for
+#                                        CLIENT_TIMEOUT_S while walking in MANUAL
+#                                        mode, the robot settles to stand
+#
+# Game controller (Gamesir T1d, run gamepad_node.py next to this file):
+#
+#   Hold L1 or L2       deadman (either left shoulder input): heartbeats only while held
+#   Left stick up       walk (released: march in place)
+#   Left stick X        steering
+#   A / X               Go / Stand (deadman held)
+#   B                   stop moving: sends Stand, which while walking settles and stops
+#   Hold R2 + D-pad     home one leg: up FL, right FR, down RR, left RL
+#   Hold C1 + C2 1.5 s  Stop (cuts torque, the legs sag)
+#
+# Releasing the deadman or losing Bluetooth switches to march in place at once and
+# stops the heartbeats, so the robot settles to stand within CLIENT_TIMEOUT_S.
+# A dashboard left open keeps sending heartbeats of its own. Full notes:
+# README.md, "Game controller".
+# =============================================================================
 import threading
 import math
 import time
