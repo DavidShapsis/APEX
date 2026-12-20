@@ -442,7 +442,9 @@ class RobodogStreamer(Node):
     # Names for the numeric codes in the status message. HEALTH_NAMES must match
     # HEALTH_BITS in pi5_main.py; AVOID_STATE_NAMES must match AvoidState.CODES
     # in vision_obstacle.py.
-    HEALTH_NAMES = ('imu', 'gps', 'compass', 'power', 'camera', 'audio', 'tof')
+    HEALTH_NAMES = ('imu', 'gps', 'compass', 'power', 'camera', 'audio', 'tof', 'gamepad')
+    # Optional hardware: reported, but absent is not a fault.
+    OPTIONAL_HEALTH = ('gamepad',)
     JOINT_NAMES = ('roll', 'pitch', 'knee')
     AVOID_STATE_NAMES = ('off', 'clear', 'avoiding', 'clearing', 'blocked', 'escape')
     # Must match TerrainState.CODES / SIDE_CODES and Foothold.CODES in tof_terrain.py.
@@ -554,8 +556,9 @@ class RobodogStreamer(Node):
             },
             'legs': legs,
             'health': {
-                'ok': all(health.values()),
-                'offline': [n for n, up in health.items() if not up],
+                'ok': all(up for n, up in health.items() if n not in self.OPTIONAL_HEALTH),
+                'offline': [n for n, up in health.items()
+                            if not up and n not in self.OPTIONAL_HEALTH],
                 'subsystems': health,
                 'mask': mask,
             },

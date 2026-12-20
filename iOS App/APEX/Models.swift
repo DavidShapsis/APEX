@@ -158,8 +158,11 @@ struct ApexStatus: Decodable, Equatable {
     func isDeactivated(_ leg: Int) -> Bool { deactivated.indices.contains(leg) && deactivated[leg] == 1 }
 
     /// Subsystems whose health bit is clear. Bit order matches HEALTH_BITS in pi5_main.py.
+    /// Optional hardware (the game controller) is left out: not connected is not a fault.
     var offlineSubsystems: [String] {
-        Subsystem.all.enumerated().compactMap { i, name in ((health >> i) & 1) == 0 ? name : nil }
+        Subsystem.all.enumerated().compactMap { i, name in
+            (!Subsystem.optional.contains(i) && ((health >> i) & 1) == 0) ? name : nil
+        }
     }
 
     func subsystemUp(_ index: Int) -> Bool { ((health >> index) & 1) == 1 }
@@ -201,8 +204,10 @@ enum Joint {
 }
 
 enum Subsystem {
-    static let all = ["IMU", "GPS", "Compass", "Power monitor", "Camera", "Audio", "ToF camera"]
-    static let icons = ["gyroscope", "location.fill", "safari", "bolt.fill", "camera.fill", "speaker.wave.2.fill", "dot.radiowaves.left.and.right"]
+    static let all = ["IMU", "GPS", "Compass", "Power monitor", "Camera", "Audio", "ToF camera", "Game controller"]
+    /// Indices that may be absent without being a fault (bit 7, gamepad_node.py link).
+    static let optional: Set<Int> = [7]
+    static let icons = ["gyroscope", "location.fill", "safari", "bolt.fill", "camera.fill", "speaker.wave.2.fill", "dot.radiowaves.left.and.right", "gamecontroller.fill"]
 }
 
 /// Must match AvoidState.CODES in vision_obstacle.py.

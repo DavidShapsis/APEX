@@ -95,7 +95,7 @@ On the robot this runs inside a ROS 2 Docker container (privileged, host network
  
 ### Game controller (optional)
 
-A Gamesir T1d Bluetooth controller can drive the robot instead of the dashboard. It is a separate ROS 2 node, `Code/Pi5/gamepad_node.py`, that publishes the same topics the dashboard does, so `pi5_main.py` has no controller-specific code.
+A Gamesir T1d Bluetooth controller can drive the robot instead of the dashboard. It is a separate ROS 2 node, `Code/Pi5/gamepad_node.py`, that publishes the same command topics the dashboard does, so `pi5_main.py` has no controller-specific command code. The one addition is the link status: the node also publishes `/apex/gamepad/connected` (Bool, about once a second), which `pi5_main.py` shows as a **Game controller** entry next to IMU, GPS and the other subsystems (see below).
 
 | Control | Action |
 |---|---|
@@ -112,6 +112,8 @@ Menu and the right stick are unused. Engaging the deadman starts the robot march
 
 **Safety.** The deadman is the existing client-link watchdog: while the robot walks in manual mode and no heartbeat has arrived for 3 s (`CLIENT_TIMEOUT_S`), it settles to the stand pose. Letting go of the deadman, or the controller disconnecting, stops the heartbeats and triggers that. The node also switches the robot to march in place at the same moment, so it stops advancing immediately instead of walking on for those 3 s. A dashboard or app left open sends heartbeats of its own and defeats this, so close them when testing the deadman. The robot refuses to home while standing or walking, as with the dashboard. Stop does not replace the hardware e-stops.
 
+**Subsystem status.** The controller is health bit 7 (`gamepad`). It appears on the OLED status screen (`Pad: connected` or `Pad: not connected`), in the dashboard API (`health.subsystems.gamepad`), and as a "Game controller" row in the iOS and Windows Subsystems views. It is optional hardware, so an absent controller is never counted as degraded: it is left out of the amber "running degraded" banners, the OLED `DOWN:` list and `health.ok`. It reads as not connected when `gamepad_node.py` is not running, or when no status message has arrived for 3 s. The dashboard web page has no per-subsystem list, so it does not display the controller.
+
 **Setup**
 1. Put the controller's Bluetooth LE address in `Code/Pi5/.env` as `APEX_GAMEPAD_MAC` (template in `.env.example`). Find it with `bluetoothctl scan on` while the controller is advertising (LED blinking).
 2. `pip install -r Code/Pi5/requirements.txt` installs `bleak`, the BLE library.
@@ -122,7 +124,7 @@ Menu and the right stick are unused. Engaging the deadman starts the robot march
 - Do **not** pair it in `bluetoothctl`. In this mode it advertises only a vendor service (`0x8650`), no standard gamepad (HID) service, so Linux never creates a joystick device and a pairing attempt is cancelled. `gamesir_t1d.py` connects directly over BLE with `bleak` and reads the state packets instead.
 - The controller sends a packet only when something changes, so a quiet controller is normal. Link health comes from the connection state, never from packet age. Any disconnect zeroes every input.
 - State packets are 20 bytes on characteristic `0x8651`, header `a1 c5 80`: four 10-bit axes packed into bytes 2 to 6 (left X, left Y, right X, right Y, centre 512), byte 7 left trigger and byte 8 right trigger (analog, but they jump from 0 to full almost at once, so they are treated as buttons), bytes 9 and 10 buttons (A `0x01`, B `0x02`, X `0x08`, Y `0x10`, L1 `0x40`, R1 `0x80`, Menu `0x04` in byte 9; C1 `0x04` and C2 `0x08` in byte 10), and the D-pad as a hat value in the low nibble of byte 11 (1 up, 3 right, 5 down, 7 left). The 16-byte `0x8655` packets look random and are ignored.
-- **Status:** on a Raspberry Pi 4 in `--dry-run` mode, with a real controller, every mapping above was confirmed (deadman, steering, walk, Go, Stand, B, all four homing chords, and the 1.5 s Stop). Publishing to the robot's ROS topics, and running `bleak` inside the ROS Docker container (it needs the host's D-Bus socket mounted), are not yet tested on the Pi 5. Test with the robot supported until they are.
+- **Status:** on a Raspberry Pi 4 in `--dry-run` mode, with a real controller, every mapping above was confirmed (deadman, steering, walk, Go, Stand, B, all four homing chords, and the 1.5 s Stop). Publishing to the robot's ROS topics, and running `bleak` inside the ROS Docker container (it needs the host's D-Bus socket mounted), are not yet tested on the Pi 5. The status bit was checked with a stubbed controller and by compiling and logic tests only; the iOS changes were not built in Xcode, and the Windows app was not launched. Test with the robot supported until they are.
 
 ### Pico Firmware
  
@@ -160,23 +162,23 @@ The [`Windows App/`](Windows%20App/) folder holds **APEX Mission Control** for W
 | IK / FK engine | Complete |
 | Gait generation | Complete |
 | Pico PID motor control | Complete |
-| Pi-Pico serial protocol | Complete — frames stage on the Pico, re-sends rate-limited to 10 Hz, heartbeat with a 1 s timeout on each Pico |
-| IMU stabilization | Complete — **verify the roll/pitch signs on a stand first** |
+| Pi-Pico serial protocol | Complete (frames stage on the Pico, re-sends rate-limited to 10 Hz, heartbeat with a 1 s timeout on each Pico) |
+| IMU stabilization | Complete (**verify the roll/pitch signs on a stand first**) |
 | GPS navigation | Complete |
 | Camera streaming | Complete |
 | Recovery path | Complete |
 | Homing / Stand / Go / Stop dashboard workflow | Complete |
 | ML obstacle avoidance | Built, needs hardware tuning |
-| Motor stall protection (software) | Complete — trips when full duty accumulates with the encoder not turning, including while walking; needs a bench check |
+| Motor stall protection (software) | Complete (trips when full duty accumulates with the encoder not turning, including while walking; needs a bench check) |
 | Per-motor current sensing (BTS7960 `IS`, MCP3208) | Built, not yet run on hardware |
-| Foot-contact abort (current-based, replaces FSR) | Built, shipped disabled — thresholds need bench calibration |
+| Foot-contact abort (current-based) | Built, shipped disabled (thresholds need bench calibration) |
 | Motor Currents dashboard panel | Complete |
-| Diagnostics panel (IMU, Pico link/firmware, angles and tracking error, Pi health, HDOP, waypoint distance, vision time, event log) | Complete — web dashboard, iOS app and Windows app |
-| Manual-driving safety: client link watchdog (stops and stands if the dashboard/app goes quiet for 3 s), hold in place, re-identify legs | Complete — simulated, needs a bench check |
+| Diagnostics panel (IMU, Pico link/firmware, angles and tracking error, Pi health, HDOP, waypoint distance, vision time, event log) | Complete (web dashboard, iOS app and Windows app) |
+| Manual-driving safety: client link watchdog (stops and stands if the dashboard/app goes quiet for 3 s), hold in place, re-identify legs | Complete (simulated, needs a bench check) |
 | Mechanical build | In progress |
-| Custom PCB | In progress |
-| CAD files | In progress |
-| Structural FEA (ANSYS) | In progress — mounting bracket first |
+| Custom PCB | Complete |
+| CAD files | Complete |
+| Structural FEA (ANSYS) | In progress (mounting bracket first) |
  
 ---
 

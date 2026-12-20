@@ -740,6 +740,8 @@ _PAGE = """
                 // A missing field (older controller) reads as 0x7F = all up.
                 // A bit can also drop mid-run (compass stops reading), so the
                 // wording is "offline", not "did not start".
+                // The game controller (bit 7) is optional: not connected is not a fault,
+                // so it is left out of this list.
                 const HEALTH_NAMES = ['IMU', 'GPS', 'compass', 'power monitor', 'camera', 'audio', 'ToF camera'];
                 const mask = (s.health === undefined) ? 0x7F : s.health;
                 const down = HEALTH_NAMES.filter((_, i) => !((mask >> i) & 1));

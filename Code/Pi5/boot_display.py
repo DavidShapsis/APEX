@@ -157,7 +157,11 @@ class BootDisplay:
 
     def _paint_summary(self, health, extra):
         rows = [DASHBOARD_URL]
+        pad = None
         if health:
+            health = dict(health)
+            # The game controller is optional: its own row, never in DOWN.
+            pad = health.pop("GAMEPAD", None)
             downs = [k for k, v in health.items() if not v]
             if downs:
                 # Wrap the down-list across lines so all of it shows.
@@ -167,6 +171,8 @@ class BootDisplay:
                     label = label[_CHARS:]
             else:
                 rows.append("all systems nominal")
+        if pad is not None:
+            rows.append("Pad: connected" if pad else "Pad: not connected")
         if extra:
             rows.append(str(extra))
         self._paint(rows, heading="APEX")
@@ -192,7 +198,8 @@ if __name__ == "__main__":
         time.sleep(0.3)
     time.sleep(0.5)
     d.summary(health={"IMU": True, "GPS": True, "Compass": True,
-                      "Power": True, "Camera": False, "Audio": True},
+                      "Power": True, "Camera": False, "Audio": True,
+                      "GAMEPAD": False},
               extra="NAV: idle")
     time.sleep(0.5)   # summary paints on a background thread
     print("boot_display self-test done"

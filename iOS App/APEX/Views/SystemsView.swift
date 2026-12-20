@@ -436,7 +436,9 @@ struct HealthCard: View {
             LazyVGrid(columns: [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)], spacing: 8) {
                 ForEach(Subsystem.all.indices, id: \.self) { i in
                     let up = s.subsystemUp(i)
-                    let color: Color = !store.isConnected ? .apexMuted : (up ? .apexGreen : .apexAmber)
+                    let optional = Subsystem.optional.contains(i)
+                    let color: Color = !store.isConnected ? .apexMuted
+                        : (up ? .apexGreen : (optional ? .apexMuted : .apexAmber))
                     HStack(spacing: 8) {
                         Image(systemName: Subsystem.icons[i])
                             .font(.system(size: 13))
@@ -456,7 +458,7 @@ struct HealthCard: View {
                     .background(Color.apexWell, in: RoundedRectangle(cornerRadius: 8))
                     .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Color.apexLine, lineWidth: 1))
                     .accessibilityElement(children: .combine)
-                    .accessibilityValue(up ? "online" : "offline")
+                    .accessibilityValue(optional ? (up ? "connected" : "not connected") : (up ? "online" : "offline"))
                 }
             }
         }

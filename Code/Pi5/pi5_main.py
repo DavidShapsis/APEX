@@ -348,7 +348,16 @@ YAW_FULL_SPIN_DEG = 90.0
 # 'tof' (bit 6) is the Arducam ToF camera: up while the terrain worker is
 # receiving frames, so it behaves like the IMU or GPS. The live depth PICTURE
 # is separate and only streams while a viewer has it open (/tof_feed).
-HEALTH_BITS = ('imu', 'gps', 'compass', 'power', 'camera', 'audio', 'tof')
+# 'gamepad' (bit 7) is the optional Bluetooth game controller: up while
+# gamepad_node.py reports a live link on /apex/gamepad/connected. It is
+# OPTIONAL, so a missing controller shows as "not connected" but never counts
+# as degraded (the dashboard banner, the iOS and Windows banners, the OLED
+# DOWN list and health.ok all skip it).
+HEALTH_BITS = ('imu', 'gps', 'compass', 'power', 'camera', 'audio', 'tof', 'gamepad')
+OPTIONAL_HEALTH = ('gamepad',)
+# gamepad_node publishes its link state about once a second; no message for
+# this long (node not running, ROS down) reads as not connected.
+GAMEPAD_STALE_S = 3.0
 
 # Magnetic declination at the operating area, degrees, EAST positive. The
 # compass measures magnetic north; GPS waypoint bearings -- and the lat/lon you
@@ -390,6 +399,7 @@ class PiQuadrupedController(Node):
         
         # --- ROS 2 Publishers & Subscribers ---
         self.joint_pub = self.create_publisher(Float32MultiArray, '/apex/kinematics/joint_targets', 10)
+        self.gamepad_sub = self.create_subscription(Bool, '/apex/gamepad/connected', self.gamepad_callback, 10)
         self.dir_sub = self.create_subscription(Int32, '/apex/navigation/cmd_dir', self.direction_callback, 10)
         self.nav_mode_sub = self.create_subscription(Bool, '/apex/navigation/nav_mode', self.nav_mode_callback, 10)
         self.avoid_sub = self.create_subscription(Bool, '/apex/vision/cmd_avoid', self.avoid_callback, 10)
@@ -569,6 +579,10 @@ class PiQuadrupedController(Node):
         # read as healthy, so an older main() reports all-ok rather than
         # tripping a false alarm on the dashboard.
         self.subsystem_health = {}
+        # Game controller link, fed by gamepad_callback; main() folds it into
+        # subsystem_health['gamepad'] with a staleness check.
+        self.gamepad_up = False
+        self.gamepad_seen_t = 0.0
         self.avoid_enabled = False
         self.avoid_state_code = 0    # AvoidState.CODES value, for the dashboard
         self.avoid_steer = 0.0
@@ -1186,6 +1200,11 @@ class PiQuadrupedController(Node):
         self.get_logger().info(
             "Manual hold ON: marching in place, steering ignored." if msg.data
             else "Manual hold OFF.")
+
+    def gamepad_callback(self, msg):
+        with self.serial_lock:
+            self.gamepad_up = bool(msg.data)
+            self.gamepad_seen_t = time.monotonic()
 
     def client_heartbeat_callback(self, msg):
         with self.serial_lock:
@@ -2160,6 +2179,7 @@ def main():
     controller.terrain = terrain
     controller.nav_engine = nav_engine
     controller.subsystem_health = dict(health)
+    controller.subsystem_health['gamepad'] = False   # optional; set live below
 
     # Started only now: camera_loop reads controller.avoid_enabled, so the
     # controller has to exist first.
@@ -2253,6 +2273,10 @@ def main():
                     # Recovers on its own: down only while a fix we once had
                     # has gone quiet, up again as soon as it returns.
                     controller.subsystem_health['gps'] = not fix_stale
+                with controller.serial_lock:
+                    pad_up = (controller.gamepad_up and
+                              time.monotonic() - controller.gamepad_seen_t < GAMEPAD_STALE_S)
+                controller.subsystem_health['gamepad'] = pad_up
                 if terrain is not None:
                     # Same idea for the ToF camera: fine at boot but no longer
                     # delivering frames lights the degrade banner.

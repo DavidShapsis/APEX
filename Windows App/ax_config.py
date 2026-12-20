@@ -25,7 +25,9 @@ WARN_MA, HIGH_MA = 5000, 8000
 
 LEG_NAMES = ["FL", "FR", "RR", "RL"]
 JOINT_NAMES = ["Roll", "Pitch", "Knee"]
-SUBSYSTEMS = ["IMU", "GPS", "Compass", "Power monitor", "Camera", "Audio", "ToF camera"]
+SUBSYSTEMS = ["IMU", "GPS", "Compass", "Power monitor", "Camera", "Audio", "ToF camera", "Game controller"]
+# May be absent without being a fault (gamepad_node.py link, health bit 7).
+OPTIONAL_SUBSYSTEMS = ["Game controller"]
 
 # "night" matches Theme.swift in the iOS app.
 PALETTES = {

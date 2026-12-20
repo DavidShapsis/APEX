@@ -1,6 +1,8 @@
 """Gamesir T1d gamepad to APEX commands.
 
-Publishes the same ROS 2 topics the dashboard uses, so pi5_main.py is untouched.
+Publishes the same ROS 2 topics the dashboard uses for commands, plus its own link
+status on /apex/gamepad/connected (Bool, about 1 Hz), which pi5_main.py shows as the
+optional 'Game controller' subsystem on the OLED and in the apps.
 
     L1 or L2 (hold)      deadman (either left shoulder input): heartbeats go out only
                          while it is held
@@ -29,6 +31,7 @@ import time
 from gamesir_t1d import T1d
 
 HEARTBEAT_S = 0.5
+LINK_S = 1.0          # how often the link state is published for the health display
 DIR_S = 0.1
 LOOP_S = 0.02
 STOP_HOLD_S = 1.5
@@ -41,6 +44,7 @@ LEG_NAMES = {0: "Front-Left", 1: "Front-Right", 2: "Rear-Right", 3: "Rear-Left"}
 
 class PrintOut:
     def heartbeat(self): pass
+    def link(self, up): pass
     def direction(self, deg): print(f"cmd_dir {deg}")
     def manual_hold(self, on): print(f"manual_hold {on}")
     def go(self): print("GO")
@@ -65,6 +69,8 @@ class RosOut:
         self.stand_p = mk(Bool, '/apex/homing/cmd_stand', 10)
         self.stop_p = mk(Bool, '/apex/homing/cmd_stop', 10)
         self.home_p = mk(Int32, '/apex/homing/cmd_home_leg', 10)
+        # Link state for the subsystem health display (pi5_main folds it in).
+        self.link_p = mk(Bool, '/apex/gamepad/connected', 10)
 
     def _b(self, pub, val):
         m = self._Bool()
@@ -72,6 +78,7 @@ class RosOut:
         pub.publish(m)
 
     def heartbeat(self): self._b(self.hb, True)
+    def link(self, up): self._b(self.link_p, up)
 
     def direction(self, deg):
         m = self._Int32()
@@ -111,6 +118,7 @@ def main():
     prev_btn = frozenset()
     prev_hat = None
     deadman_prev = False
+    last_link, last_link_t = None, 0.0
     walking = False             # last manual_hold state sent is "not walking"
     last_hb = last_dir = 0.0
     last_deg = None
@@ -126,6 +134,11 @@ def main():
             s = pad.state
             btn = s["btn"]
             connected = pad.connected
+            # Link state for the health display: on change and about once a
+            # second, so pi5_main can tell a dead node from a dropped pad.
+            if connected != last_link or now - last_link_t >= LINK_S:
+                out.link(connected)
+                last_link, last_link_t = connected, now
             deadman = connected and ("L1" in btn or "L2" in btn)
 
             if args.debug:

@@ -5,7 +5,7 @@ controller that sends a shorter status still works."""
 
 import time
 
-from ax_config import PACK_LOW_V, PACK_CUTOFF_V, LEG_NAMES, SUBSYSTEMS
+from ax_config import PACK_LOW_V, PACK_CUTOFF_V, LEG_NAMES, SUBSYSTEMS, OPTIONAL_SUBSYSTEMS
 
 
 def default_status():
@@ -58,8 +58,15 @@ def subsystem_up(s, index):
 
 
 def offline_subsystems(s):
-    return [name for i, name in enumerate(SUBSYSTEMS) if not subsystem_up(s, i)]
+    return [name for i, name in enumerate(SUBSYSTEMS)
+            if name not in OPTIONAL_SUBSYSTEMS and not subsystem_up(s, i)]
 
+
+def subsystem_text(name, up):
+    """Display text for one subsystem: optional hardware reads Connected / Not connected."""
+    if name in OPTIONAL_SUBSYSTEMS:
+        return "Connected" if up else "Not connected"
+    return "Online" if up else "Offline"
 
 def gps_coordinate(s):
     g = s["gps"]

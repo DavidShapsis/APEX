@@ -8,7 +8,7 @@ import tkinter as tk
 from tkinter import ttk
 
 import ax_models
-from ax_config import APP_NAME, APEX_SSID, AUTO, DEFAULT_LAYOUT, SUBSYSTEMS
+from ax_config import APP_NAME, APEX_SSID, AUTO, DEFAULT_LAYOUT, SUBSYSTEMS, OPTIONAL_SUBSYSTEMS
 from ax_widgets import (IconButton, Pill, Rail, Rows, ScrollFrame, _popup, copy_text, frame, label,
                         make_copyable, put, wrapping)
 
@@ -190,8 +190,8 @@ class LayoutMixin:
                  if self.last_update else "--")
         for i, name in enumerate(SUBSYSTEMS):
             up = ax_models.subsystem_up(s, i)
-            self.side_health.set(name, ("Online" if up else "Offline") if live else "--",
-                                 "good" if up else "amber")
+            self.side_health.set(name, ax_models.subsystem_text(name, up) if live else "--",
+                                 "good" if up else ("fg" if name in OPTIONAL_SUBSYSTEMS else "amber"))
         w = self.wifi or {}
         on = w.get("on_apex")
         self.side_net.set("Wi-Fi", w.get("ssid") or (APEX_SSID + " (by IP)" if w.get("on_subnet") else "--"),

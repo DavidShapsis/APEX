@@ -8,7 +8,7 @@ from tkinter import ttk
 from PIL import Image, ImageTk
 
 import ax_models
-from ax_config import (JOINT_NAMES, LEG_NAMES, SUBSYSTEMS, PACK_LOW_V, PACK_CUTOFF_V, WARN_MA, HIGH_MA)
+from ax_config import (JOINT_NAMES, LEG_NAMES, SUBSYSTEMS, OPTIONAL_SUBSYSTEMS, PACK_LOW_V, PACK_CUTOFF_V, WARN_MA, HIGH_MA)
 from ax_ui_drive import enable
 from ax_widgets import Card, Rows, ScrollFrame, frame, label, put, wrapping
 
@@ -309,8 +309,8 @@ class SystemsMixin:
                                   live=live and not down)
         for i, name in enumerate(SUBSYSTEMS):
             up = ax_models.subsystem_up(s, i)
-            self.health_rows.set(name, ("Online" if up else "Offline") if live else "--",
-                                 "good" if up else "amber")
+            self.health_rows.set(name, ax_models.subsystem_text(name, up) if live else "--",
+                                 "good" if up else ("fg" if name in OPTIONAL_SUBSYSTEMS else "amber"))
         reporting = ax_models.legs_reporting_current(s) if live else 0
         self.current_card.chip.set("{}/4 LEGS".format(reporting), live=reporting == 4)
         for leg, cells in enumerate(self.current_cells):
@@ -377,8 +377,13 @@ class SystemsMixin:
         flag(self.r_sub, "Overall", ok, "--" if ok is None else "All up" if ok
              else "Down: " + ", ".join(health.get("offline") or []))
         subs = health.get("subsystems") or {}
-        for name, key in zip(SUBSYSTEMS, ("imu", "gps", "compass", "power", "camera", "audio", "tof")):
-            flag(self.r_sub, name, subs.get(key), m.up_down(subs.get(key)))
+        for name, key in zip(SUBSYSTEMS, ("imu", "gps", "compass", "power", "camera", "audio", "tof", "gamepad")):
+            if name in OPTIONAL_SUBSYSTEMS:
+                v = subs.get(key)
+                self.r_sub.set(name, "--" if v is None else ax_models.subsystem_text(name, v),
+                               "good" if v else "fg")
+            else:
+                flag(self.r_sub, name, subs.get(key), m.up_down(subs.get(key)))
         flag(self.r_sub, "Camera frame age", dig(doc, "camera", "live"),
              m.fmt(dig(doc, "camera", "frame_age_s"), 2, " s"))
 
