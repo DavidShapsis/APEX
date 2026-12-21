@@ -5,7 +5,7 @@ the last packet of the same characteristic marked, and flags any packet the
 decoder in gamesir_t1d.py would IGNORE (wrong length or header). Use it to see what
 the controller really sends, for example when the left stick is pushed down.
 
-    python3 t1d_raw.py --mac C6:86:A1:06:21:1D
+    python3 t1d_raw.py --mac XX:XX:XX:XX:XX:XX
 
 Ctrl+C to stop. Stop gamepad_node.py first: only one program can hold the link.
 """

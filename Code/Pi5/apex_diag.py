@@ -41,6 +41,7 @@ import urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
+import link_frame  # noqa: E402
 
 
 def _load_env_file(path):
@@ -609,7 +610,10 @@ def check_tilt_signs():
     if pitch_ok and roll_ok:
         return Result(PASS, "pitch and roll signs are correct", d)
     if pitch_flip or roll_flip:
-        return Result(FAIL, "a sign is reversed: stabilization would push the wrong way", d)
+        d.append("Fix: change ROLL_SIGN / PITCH_SIGN in imu.py, then check with bench_imu_signs.py. "
+                 "This test reads the raw chip and ignores those two settings.")
+        return Result(FAIL, "a sign is reversed: stabilization would push the wrong way "
+                            "(unless imu.py already corrects it)", d)
     return Result(WARN, "tilt was too small to tell; repeat with about 20 degrees", d)
 
 
@@ -912,7 +916,7 @@ def check_picos():
             continue
         s['ser'].close()
         lines = [ln.decode('utf-8', 'ignore').strip() for ln in s['buf'].split(b'\n')[:-1]]
-        lines = [ln for ln in lines if ln]
+        lines = [link_frame.check_line(ln)[0] for ln in lines if ln]
         kinds = {}
         for ln in lines:
             k = ln.split(',')[0]

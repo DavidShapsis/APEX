@@ -84,7 +84,7 @@ from inverse_kinematics.ik_and_gait import (
     InverseKinematics, GaitPath, GaitIK, RecoveryPath,
     LEG_FL, LEG_FR, LEG_RR, LEG_RL, LEG_ORDER, LEG_NAMES,
     HIP_POSITIONS, LEG_SIGN_X, LEG_SIGN_Y,
-    phase_offsets, HOME_POSE, cartesian_ramp, body_twist_xy_path,
+    phase_offsets, HOME_POSE, cartesian_ramp, ramp_schedule, body_twist_xy_path,
     body_shift_profile, apply_body_shift, attitude_height_offsets,
     GAIT_STEPS, SWING_STEPS,
 )
@@ -287,6 +287,18 @@ HEARTBEAT_S = 0.2
 # loop has completed a pass within this long; a hung loop then lets the
 # Picos time out and hold instead of walking on unsteered.
 CONTROL_LOOP_STALE_S = 0.5
+# A control loop that raises on every pass for this long stops the walk.
+LOOP_FAIL_STOP_S = 1.0
+# check_legs(): no good line from a leg for this long while walking (the Picos
+# send several every 200 ms) means its controller or its wire has failed.
+LEG_SILENT_S = 1.0
+# ...and a leg whose reports disagree with what it was told for this long (switched
+# off, not walking, or still walking) missed something, or its message was lost.
+LEG_MISMATCH_S = 0.5
+# The robot has fallen or been picked up: stop walking when it leans more than this
+# for this long, and refuse Go. Power stays on, the legs hold the stand pose.
+TILT_STOP_DEG = 35.0
+TILT_STOP_S = 1.0
 # Must match FW_VERSION in Pico/pico_main.py. A leg reporting anything else
 # (or nothing -- firmware too old to report it) was missed in a reflash; it is
 # logged and flagged on the dashboard. Since 20261220 (link protocol 2: frame
@@ -298,12 +310,44 @@ CONTROL_LOOP_STALE_S = 0.5
 # (see hold_still.py). 0 or None keeps the old march-in-place behaviour.
 HOLD_STILL_AFTER_S = HOLD_AFTER_S
 
-EXPECTED_PICO_FW = 20261221
+EXPECTED_PICO_FW = 20261224
+
+# Confirmed delivery (link protocol 3). The Pico answers each accepted frame with
+# ACK and each Stop with RELAXED. A frame with no answer after ACK_TIMEOUT_S is
+# sent again, up to FRAME_RETRIES times for a move that starts something (a
+# ramp, a recovery, the first walking frame) and RESEND_RETRIES times for a
+# steering update to a leg that is walking anyway. If a leg never answers a
+# walk's first frame the whole walk is called off.
+ACK_TIMEOUT_S = 0.08
+FRAME_RETRIES = 5
+RESEND_RETRIES = 15
+# Stop is repeated this often until every leg has answered it. A leg that has
+# not after STOP_WARN_S is logged; the repeats go on until STOP_GIVE_UP_S.
+STOP_RETRY_S = 0.06
+STOP_WARN_S = 1.0
+STOP_GIVE_UP_S = 15.0
+
+# Go, and the walk that follows its ramp, need every leg measured within this
+# many degrees of where it was sent. Wide enough for a loaded knee's sag, far
+# below what a leg that missed its Stand ramp shows (over 90 deg).
+ARRIVE_TOL_DEG = 10.0
+# After Go's ramp, wait this much longer for a slow leg before calling it off.
+GO_ARRIVE_WAIT_S = 1.5
+
+# A leg that aborts more than this many times inside the window is left unpowered
+# instead of being driven into the same jam again. Stop or Home clears it.
+RECOVERY_MAX = 2
+RECOVERY_WINDOW_S = 20.0
+
+# Most the steering command may change per re-sent frame (MIN_GAIT_RESEND_S
+# apart). Straight to full spin in one frame moved planted feet 7 cm in a tick.
+SLEW_DIRECTION_DEG = 20.0
+SLEW_STRIDE = 0.34
 
 # Event log for the dashboard: the last EVENT_LOG_LEN STALL / CONTACT / ABORTED
 # lines, with the time, leg and joint. Codes go into the status message.
 EVENT_LOG_LEN = 20
-EVENT_KINDS = {'STALL': 1, 'CONTACT': 2, 'ABORTED': 3}
+EVENT_KINDS = {'STALL': 1, 'CONTACT': 2, 'ABORTED': 3, 'RUNAWAY': 4}
 JOINT_CODES = {'roll': 0, 'pitch': 1, 'knee': 2}
 
 # Client link watchdog. The dashboard and the iOS app both poll the robot
@@ -387,6 +431,8 @@ HEADING_MAX_AGE_S = 3.0
 # with a frozen lat/lon, so bearing-to-waypoint stops changing. GGA is 1 Hz;
 # allow a few missed sentences before treating the fix as stale.
 GPS_FIX_MAX_AGE_S = 5.0
+# A fix this imprecise can be tens of metres off: hold position instead.
+GPS_MAX_HDOP = 5.0
 # ToF camera: the worker reads ~30 fps; no new frame for this long means the
 # camera or its CSI link died, and the 'tof' subsystem reports offline.
 TOF_MAX_AGE_S = 2.0
@@ -504,6 +550,18 @@ class PiQuadrupedController(Node):
         self.link_stats = {}
         # monotonic time each UART last delivered a complete line, by port name.
         self.port_last_heard = {}
+        # Ports whose Pico puts a checksum on its lines: one without a good check
+        # is then damaged, and dropped.
+        self.checked_ports = set()
+        self.bad_lines = {}
+        # What each leg says it is doing (POS <state>), and the disagreement being
+        # timed for it: leg id -> (kind, since). See check_legs.
+        self.leg_state = {}
+        self.leg_odd = {}
+        # Whether the last thing sent to the legs was a Stop.
+        self.last_was_stop = False
+        # Leaning past TILT_STOP_DEG (set by the control loop).
+        self.tipped = False
         # [valid, roll*10, pitch*10] from the IMU, refreshed by the control loop
         # for the dashboard (it is shown even when the robot is not walking).
         self.imu_readout = [0, 0, 0]
@@ -573,6 +631,31 @@ class PiQuadrupedController(Node):
         # the cyclic gait at the deadline unless Stop, Stand, a recovery or a
         # reset clears it first.
         self.walk_pending = None
+        # Frames sent and not yet acknowledged: leg id -> dict, newest only.
+        self.unacked = {}
+        # Legs that have not confirmed the last Stop: leg id -> next send time.
+        self.stop_pending = {}
+        self.stop_sent_t = 0.0
+        # Counts Stops. Whoever decides on a move notes it first, and the move is
+        # dropped if it has changed by the time it would be queued or resent, so
+        # nothing decided before a Stop can power a leg after it.
+        self.stop_gen = 0
+        self.stop_warned = False
+        # When the walking cycle playing now began on the legs (None = none is).
+        # Every walking frame carries its age, so a late leg joins in step.
+        self.cycle_t0 = None
+        self.frame_send_s = 0.05        # measured time to put one frame on the wire
+        # When the one-shot move sent last will have played out.
+        self.motion_until = 0.0
+        # Recent aborts [(time, leg id)], and legs given up on (RECOVERY_MAX).
+        self.recovery_log = []
+        self.faulted_legs = set()
+        # The operator (Stand, NAV stop) ended a walk that hold_still.py may be
+        # holding; the control loop then forgets the hold instead of resuming.
+        self.hold_cancel = False
+        # True when the robot may have been picked up since the terrain map was
+        # made: at boot and after every Stop.
+        self.terrain_stale = True
         # monotonic time of the control loop's last pass; None until main()
         # starts it. See CONTROL_LOOP_STALE_S.
         self.control_loop_t = None
@@ -627,6 +710,16 @@ class PiQuadrupedController(Node):
         self.gait_worker_thread = threading.Thread(target=self._gait_serial_worker, daemon=True)
         self.gait_worker_thread.start()
 
+    def create_subscription(self, msg_type, topic, callback, *args, **kwargs):
+        """An exception that leaves a callback ends the executor thread, and Stop
+        arrives through that thread. So none leaves."""
+        def guarded(msg):
+            try:
+                callback(msg)
+            except Exception as e:
+                self.get_logger().error(f"{topic}: ignored a message that failed: {e!r}")
+        return super().create_subscription(msg_type, topic, guarded, *args, **kwargs)
+
     def init_serial_ports(self):
         """Initializes connection to all 4 leg Picos."""
         for port in self.pico_ports:
@@ -653,12 +746,21 @@ class PiQuadrupedController(Node):
                     self.rx_buffers[idx] += s.read(pending)
                 while b'\n' in self.rx_buffers[idx]:
                     raw, self.rx_buffers[idx] = self.rx_buffers[idx].split(b'\n', 1)
-                    line = raw.decode('utf-8', errors='ignore').strip()
+                    line, checked = link_frame.check_line(
+                        raw.decode('utf-8', errors='ignore').strip())
+                    if checked:
+                        self.checked_ports.add(s.port)
+                    elif s.port in self.checked_ports:
+                        self.bad_lines[s.port] = self.bad_lines.get(s.port, 0) + 1
+                        _log_every("badline" + s.port,
+                                   f"[PICO] {s.port}: dropped a damaged line "
+                                   f"({self.bad_lines[s.port]} so far)", every_s=10.0)
+                        continue
                     if line:
                         messages.append((s, line))
                         self.port_last_heard[s.port] = time.monotonic()
             except Exception as e:
-                self.get_logger().error(f"Serial read error on {s.port}: {e}")
+                _log_every("read" + s.port, f"Serial read error on {s.port}: {e}")
         return messages
 
     def build_gait(self, fwd_stride, yaw_deg, roll_tilt=0.0, pitch_tilt=0.0,
@@ -732,9 +834,11 @@ class PiQuadrupedController(Node):
         """
         def _start(leg_id):
             return start_pose[leg_id] if isinstance(start_pose, dict) else start_pose
+        schedule = ramp_schedule(
+            self.ik_engine, [(_start(l), target_by_leg[l]) for l in LEG_ORDER], steps=steps)
         ramp = {
             leg_id: cartesian_ramp(self.ik_engine, _start(leg_id),
-                                   target_by_leg[leg_id], steps=steps)
+                                   target_by_leg[leg_id], steps=steps, schedule=schedule)
             for leg_id in LEG_ORDER
         }
         num_steps = len(ramp[LEG_FL])
@@ -789,7 +893,29 @@ class PiQuadrupedController(Node):
                 f"Cannot home {LEG_NAMES.get(leg_id, leg_id)}: leg not identified yet.")
             return
         with self.serial_lock:
+            self.stop_pending.pop(leg_id, None)
+            self.faulted_legs.discard(leg_id)
             self.command_queue.append((self.home_marker, [(leg_id, s)]))
+
+    def record_homed(self, line):
+        """Handles 'HOMED,<leg>', a Pico's answer to Home. True if consumed."""
+        if not line.startswith("HOMED,"):
+            return False
+        try:
+            leg_id = int(line.split(',')[1])
+        except (IndexError, ValueError):
+            return True
+        if leg_id not in LEG_NAMES:
+            return True
+        with self.serial_lock:
+            self.homed[leg_id] = True
+            # Freshly placed and zeroed: HOME_POSE is where this leg is until
+            # something moves it. The last position report was measured from the
+            # OLD zero, so a Stand inside the next 200 ms must not ramp from it.
+            self.moved_since_home[leg_id] = False
+            self.leg_pose.pop(leg_id, None)
+        self.get_logger().info(f"{LEG_NAMES[leg_id]} homed.")
+        return True
 
     def request_stop(self):
         """Ends the active walk and cuts holding torque on every identified
@@ -802,16 +928,34 @@ class PiQuadrupedController(Node):
         there is no sit-down sequence. Safe once it is off the ground or
         otherwise supported; use with that in mind while it's load-bearing.
         """
+        now = time.monotonic()
         with self.serial_lock:
+            self.stop_gen += 1
             self.walking_enabled = False
             self.walk_pending = None
             self.standing = False
+            # Nothing queued or unconfirmed may reach a leg after this. The
+            # worker repeats the Stop until every leg has answered it.
+            self.gait_update_queue = None
+            self.emergency_queue = None
+            self.current_activity = RobotActivity.NORMAL
+            self.unacked.clear()
+            self.cycle_t0 = None
+            self.motion_until = 0.0
+            self.faulted_legs.clear()
+            self.recovery_log.clear()
+            self.hold_cancel = True
+            self.last_was_stop = True
+            self.terrain_stale = True
             # Unpowered legs sag, so they are no longer where they were homed.
             for leg_id in LEG_ORDER:
                 self.moved_since_home[leg_id] = True
             targets = self.active_legs()
             if targets:
                 self.command_queue.append((self.relax_marker, targets))
+                self.stop_pending = {leg_id: now + STOP_RETRY_S for leg_id, _ in targets}
+                self.stop_sent_t = now
+                self.stop_warned = False
 
     def request_deactivate_leg(self, leg_id):
         """Debug/testing only: the gait loop keeps computing this leg's path
@@ -848,22 +992,28 @@ class PiQuadrupedController(Node):
         buffer -- it advances to index 1 on the first tick (see the "stale
         target for one tick" note in ENGINEERING_NOTES).
         """
-        if not self._send_stand_hold():
-            return False
         with self.serial_lock:
-            self.standing = True
-            self.walking_enabled = False
+            gen = self.stop_gen
+            if not (self.walking_enabled or self.walk_pending is not None or self.standing):
+                return False        # a Stop got here first
+        if not self._send_stand_hold(gen, standing=True):
+            return False
         self.get_logger().info("Settling to stand pose; walking stopped.")
         return True
 
-    def _send_stand_hold(self):
+    def _send_stand_hold(self, gen, standing=None):
         """Queue the 2-entry one-shot that sends every HOMED leg to the stand
-        pose and holds it there. Does not touch standing/walking_enabled."""
-        with self.serial_lock:
-            self.walk_pending = None    # a Go ramp in progress must not turn into a walk
+        pose and holds it there, and end any walk. gen: stop_gen when the caller
+        decided this. standing: new value of self.standing, None = leave it."""
         hold = list(self.stand_pose) + [0.0]
         frame = [[list(hold) for _ in LEG_ORDER] for _ in range(2)]
-        return self.send_entire_gait(frame, cycle=False)
+
+        def ended():
+            self.walk_pending = None    # a Go ramp in progress must not turn into a walk
+            self.walking_enabled = False
+            if standing is not None:
+                self.standing = standing
+        return self.send_entire_gait(frame, cycle=False, gen=gen, then=ended)
 
     def stand_start_poses(self):
         """{leg_id: joint pose to ramp from} for Stand, or (None, reason).
@@ -905,8 +1055,42 @@ class PiQuadrupedController(Node):
                               "since it was homed. Re-home every leg before Stand.")
         return starts, None
 
-    def request_stand(self):
+    def _legs_off_target(self, target_by_leg):
+        """['FL knee 95 deg off', ...] for every leg not measured within
+        ARRIVE_TOL_DEG of its target, or with no fresh position report.
+        Deactivated legs are skipped: they are not being sent anywhere."""
+        now = time.monotonic()
+        poses = dict(self.leg_pose)
+        out = []
+        for leg_id, target in target_by_leg.items():
+            if leg_id in self.deactivated_legs:
+                continue
+            entry = poses.get(leg_id)
+            if entry is None or now - entry[0] > LEG_POSE_MAX_AGE_S:
+                out.append(f"{LEG_NAMES[leg_id]} has no fresh position report")
+                continue
+            worst, joint = max((abs(a - b), j) for a, b, j in
+                               zip(entry[1], target, ('roll', 'pitch', 'knee')))
+            if worst > ARRIVE_TOL_DEG:
+                out.append(f"{LEG_NAMES[leg_id]} {joint} is {worst:.0f} deg off")
+        return out
+
+    def stand_ready(self):
+        """None when the robot is standing still at the stand pose, else why not.
+        `standing` alone only means that a Stand was sent."""
+        if not self.standing:
+            return "the robot is not standing"
+        if time.monotonic() < self.motion_until:
+            return "still moving to the stand pose"
+        off = self._legs_off_target({l: self.stand_pose for l in LEG_ORDER})
+        return f"not every leg reached the stand pose ({'; '.join(off)})" if off else None
+
+    def request_stand(self, auto=False):
         """Bring the robot to the static stand pose.
+
+        auto=True is the control loop's own stand-still (hold_still.py). Anyone
+        else asking for Stand also ends such a hold, so the robot stays standing
+        until Go instead of walking off when the hold's reason goes away.
 
         From rest this is a Cartesian ramp out of HOME_POSE. If the robot is
         already walking it is a direct settle instead -- ramping from HOME_POSE
@@ -926,7 +1110,7 @@ class PiQuadrupedController(Node):
         if not_ready:
             self.get_logger().error(
                 f"Refusing to stand: {', '.join(not_ready)} has not reported Pico firmware "
-                f"{EXPECTED_PICO_FW} (link protocol 2). Flash every Pico with the matching "
+                f"{EXPECTED_PICO_FW} (link protocol 3). Flash every Pico with the matching "
                 "firmware, or wait a second if the robot was only just powered.")
             return False
         if self.reid_started is not None:
@@ -934,6 +1118,15 @@ class PiQuadrupedController(Node):
             return False
         with self.serial_lock:
             self.walk_pending = None    # Stand during Go's ramp cancels the walk
+            if not auto:
+                self.hold_cancel = True
+            gen = self.stop_gen
+            faulted = [LEG_NAMES[l] for l in LEG_ORDER if l in self.faulted_legs]
+        if faulted:
+            self.get_logger().error(
+                f"Refusing to stand: {', '.join(faulted)} kept jamming and was switched off. "
+                "Support the robot, press Stop, clear the jam, then Stand.")
+            return False
         if self.walking_enabled:
             return self.settle_to_stand()
         starts, why_not = self.stand_start_poses()
@@ -942,12 +1135,11 @@ class PiQuadrupedController(Node):
             return False
         target = {leg_id: self.stand_pose for leg_id in LEG_ORDER}
         ramp = self.build_ramp(starts, target)
-        if not self.send_entire_gait(ramp, cycle=False):
-            return False
-        with self.serial_lock:
+
+        def standing_up():
             self.standing = True
             self.walking_enabled = False
-        return True
+        return self.send_entire_gait(ramp, cycle=False, gen=gen, then=standing_up)
 
     def gait_entry_pose(self, gait):
         """{leg_id: first frame that leg will actually be commanded} for a cyclic gait.
@@ -1002,6 +1194,16 @@ class PiQuadrupedController(Node):
                                swing_height=swing_height)
 
     @staticmethod
+    def slew_command(direction, stride_scale, last_direction, last_stride):
+        """The next (direction, stride scale) to send on the way from what the
+        legs were last sent to what is wanted, a bounded step at a time."""
+        def toward(last, want, step):
+            return max(last - step, min(last + step, want))
+        want = max(-90.0, min(90.0, float(direction)))
+        return (toward(float(last_direction), want, SLEW_DIRECTION_DEG),
+                toward(float(last_stride), float(stride_scale), SLEW_STRIDE))
+
+    @staticmethod
     def command_motion(direction, stride_scale):
         """(forward stride cm, yaw deg per cycle) for a turn command -- the
         mapping gait_for_command builds from. Split out so the ToF terrain
@@ -1038,6 +1240,7 @@ class PiQuadrupedController(Node):
         with self.serial_lock:
             if self.walking_enabled or self.walk_pending is not None:
                 return True
+            gen = self.stop_gen
         if not (self.standing and all(self.homed.values())):
             self.get_logger().error("Refusing to walk: home every leg and Stand first.")
             return False
@@ -1049,6 +1252,15 @@ class PiQuadrupedController(Node):
             return False
         if self.reid_started is not None:
             self.get_logger().error("Refusing to walk: legs are being re-identified.")
+            return False
+        why_not = self.stand_ready()
+        if why_not:
+            self.get_logger().error(f"Refusing to walk: {why_not}.")
+            return False
+        if self.tipped:
+            self.get_logger().error(
+                f"Refusing to walk: the IMU says the robot leans more than {TILT_STOP_DEG:.0f} "
+                "deg. If it is level, the IMU is not mounted the way imu.py assumes.")
             return False
         pack_mv = self.pack_voltage_mv()
         if 0 <= pack_mv < PACK_CUTOFF_MV:
@@ -1062,17 +1274,17 @@ class PiQuadrupedController(Node):
             stride_scale = self.cmd_stride_scale
             swing_height = self.cmd_swing_height
         gait = self.gait_for_command(direction, stride_scale, swing_height=swing_height)
-        ramp = self.build_ramp(self.stand_pose, self.gait_entry_pose(gait))
-        if not self.send_entire_gait(ramp, cycle=False):
-            return False
-        with self.serial_lock:
-            self.walk_pending = (time.monotonic() + (len(ramp) - 1) * STEP_TICK_S + 0.2, gait)
-            self.last_sent_direction = direction
+        entry = self.gait_entry_pose(gait)
+        ramp = self.build_ramp(self.stand_pose, entry)
+
+        def starting():
+            self.walk_pending = (time.monotonic() + (len(ramp) - 1) * STEP_TICK_S + 0.2, gait, entry)
+            self.last_sent_direction = max(-90.0, min(90.0, float(direction)))
             self.last_sent_stride_scale = stride_scale
             self.last_sent_swing = swing_height
             self.last_sent_roll = 0.0
             self.last_sent_pitch = 0.0
-        return True
+        return self.send_entire_gait(ramp, cycle=False, gen=gen, then=starting)
 
     def record_motor_currents(self, line):
         """Stores a 'CUR,<leg>,<6 x mA>' line. True if the line was consumed."""
@@ -1116,8 +1328,8 @@ class PiQuadrupedController(Node):
 
     def record_leg_pose(self, line):
         """Stores a 'POS,<leg>,<roll>,<pitch>,<knee>,<enc errors>,<homed>,<fw>,
-        <roll err>,<pitch err>,<knee err>' line (the last four are optional, for
-        older firmware). True if the line was consumed.
+        <roll err>,<pitch err>,<knee err>,<state>' line (the last five are optional,
+        for older firmware). True if the line was consumed.
 
         Besides the angles, the trailing <homed> flag is the Pico's own view of
         whether it still has its encoder zero, and it is reconciled with ours:
@@ -1139,6 +1351,7 @@ class PiQuadrupedController(Node):
             fw = int(parts[7]) if len(parts) > 7 else -1
             track = (tuple(float(v) for v in parts[8:11])
                      if len(parts) > 10 else None)
+            state = int(parts[11]) if len(parts) > 11 else None
         except (IndexError, ValueError):
             return True
         if leg_id not in LEG_NAMES or not all(math.isfinite(v) for v in pose):
@@ -1153,6 +1366,7 @@ class PiQuadrupedController(Node):
             self.enc_errors[leg_id] = errs
             self.leg_fw[leg_id] = fw
             self.leg_track_err[leg_id] = track
+            self.leg_state[leg_id] = state
             fw_news = fw != EXPECTED_PICO_FW and self._fw_warned.get(leg_id) != fw
             if fw_news:
                 self._fw_warned[leg_id] = fw
@@ -1181,24 +1395,142 @@ class PiQuadrupedController(Node):
             self._leg_lost_home(leg_id)
         return True
 
-    def _leg_lost_home(self, leg_id):
-        """A Pico has reset: its encoder zero is gone and it is holding wherever
-        it happened to be. Stop treating it as homed, stop the walk, and park
-        the legs that ARE still homed at the stand pose. The reset leg is sent
-        nothing (the worker never sends motion to an un-homed leg) -- any angle
-        commanded to it now would be measured from a false zero.
+    def _leg_lost_home(self, leg_id, why="controller RESET and lost its home position"):
+        """A Pico has reset (or cut a runaway joint): its encoder zero is gone.
+        Stop treating it as homed, stop the walk, and park the legs that ARE still
+        homed at the stand pose. The reset leg is sent nothing (the worker never
+        sends motion to an un-homed leg) -- any angle commanded to it now would be
+        measured from a false zero.
         """
         with self.serial_lock:
             self.homed[leg_id] = False
-            was_up = self.walking_enabled or self.standing
+            gen = self.stop_gen
+            # Legs still on the Stand ramp finish it by themselves.
+            was_moving = self.walking_enabled or self.walk_pending is not None
             self.walking_enabled = False
+            self.walk_pending = None
             self.standing = False
             self.gait_update_queue = None
+            self.unacked.pop(leg_id, None)
         self.get_logger().error(
-            f"{LEG_NAMES.get(leg_id, leg_id)} controller RESET and lost its home position. "
+            f"{LEG_NAMES.get(leg_id, leg_id)} {why}. "
             "Walking stopped. Support the robot, press Stop, reposition that leg and home it again.")
-        if was_up:
-            self._send_stand_hold()
+        if was_moving:
+            self._send_stand_hold(gen)
+
+    def record_frame_reply(self, line):
+        """The Pico's answers to what was sent (link protocol 3). True if consumed.
+
+          ACK,<leg>,<seq>          frame accepted
+          RELAXED,<leg>            Stop carried out
+          JUMP,<leg>,<joint>,<deg> frame refused: it starts that far from the leg
+          RUNAWAY,<leg>,<joint>    joint went the wrong way at full duty; leg cut
+        """
+        kind = line.split(',', 1)[0]
+        if kind not in ('ACK', 'RELAXED', 'JUMP', 'RUNAWAY'):
+            return False
+        parts = line.split(',')
+        try:
+            leg_id = int(parts[1])
+            name = LEG_NAMES[leg_id]
+            seq = int(parts[2]) if kind == 'ACK' else None
+        except (IndexError, ValueError, KeyError):
+            return True
+        if kind == 'ACK':
+            with self.serial_lock:
+                entry = self.unacked.get(leg_id)
+                if entry is not None and entry['seq'] == seq:
+                    del self.unacked[leg_id]
+        elif kind == 'RELAXED':
+            with self.serial_lock:
+                self.stop_pending.pop(leg_id, None)
+        elif kind == 'JUMP':
+            with self.serial_lock:
+                entry = self.unacked.pop(leg_id, None)
+            self.get_logger().error(
+                f"{name} refused a move that starts {parts[3] if len(parts) > 3 else '?'} deg "
+                f"from where its {parts[2] if len(parts) > 2 else 'joint'} is. Support the "
+                "robot and press Stop, then Stand.")
+            self._delivery_failed(leg_id, entry)
+        elif not self.homed[leg_id]:
+            self.get_logger().info(
+                f"{name} was moved before it was homed and switched its motors off. Normal "
+                "when placing it by hand: put it in the home pose and home it.")
+        else:
+            joint = parts[2] if len(parts) > 2 else 'a joint'
+            self._leg_lost_home(leg_id, why=(
+                f"{joint} ran away from its target at full power, so the leg was switched "
+                "off. Its motor and encoder probably disagree: swap that encoder's A/B wires "
+                "or the motor wires (the REVERSE setting cannot fix this)"))
+        return True
+
+    def _delivery_failed(self, leg_id, entry):
+        """A leg never confirmed (or refused) a frame. If that was the start of
+        a walk, the other three are walking without it: stand them still. After
+        a Stand ramp nothing more is needed, Go checks the legs' positions."""
+        if entry is None:
+            return
+        if entry['cyclic'] and entry['start']:
+            self.get_logger().error(
+                f"{LEG_NAMES[leg_id]} did not take the walking gait. Walk called off, "
+                "holding the stand pose.")
+            self._send_stand_hold(entry['gen'], standing=True)
+
+    def check_legs(self):
+        """Compare what the legs report with what we believe, every control-loop
+        pass. Messages such as ABORTED and PILOST are sent once; a damaged one, or a
+        Pico that simply dies, used to leave three legs walking on for good."""
+        now = time.monotonic()
+        with self.serial_lock:
+            if self.current_activity == RobotActivity.RECOVERY or self.reid_started is not None:
+                self.leg_odd.clear()
+                return
+            gen = self.stop_gen
+            walking, standing = self.walking_enabled, self.standing
+            moving = walking or self.walk_pending is not None
+            stopped = self.last_was_stop
+            ports = {l: s for l, s in self.active_legs()
+                     if self.homed.get(l) and l not in self.deactivated_legs
+                     and l not in self.faulted_legs}
+            silent, act = [], None
+            for leg_id in ports:
+                heard, pose = self.leg_pose.get(leg_id, (now, None))
+                if now - heard > LEG_SILENT_S:
+                    silent.append(LEG_NAMES[leg_id])
+                    continue
+                state, kind = self.leg_state.get(leg_id), None
+                if (state is None or pose is None or leg_id in self.unacked
+                        or leg_id in self.stop_pending):
+                    pass                        # old firmware, or an answer is still due
+                elif (moving or standing) and (state & 1 or not state & 2):
+                    kind = 'off'
+                elif walking and not state & 4:
+                    kind = 'not walking'
+                elif not moving and state & 4:
+                    kind = 'still walking'
+                if kind is None:
+                    self.leg_odd.pop(leg_id, None)
+                elif self.leg_odd.get(leg_id, (None,))[0] != kind:
+                    self.leg_odd[leg_id] = (kind, now)
+                elif act is None and now - self.leg_odd[leg_id][1] >= LEG_MISMATCH_S:
+                    act = (leg_id, kind, pose)
+                    del self.leg_odd[leg_id]
+            if act is not None and act[1] == 'still walking' and stopped:
+                self.stop_pending[act[0]] = now     # the worker repeats the Stop
+                self.stop_sent_t = now
+        if silent and moving:
+            self.get_logger().error(
+                f"Nothing heard from {', '.join(silent)} for {LEG_SILENT_S:.0f} s. Walk stopped, "
+                "holding the stand pose. Check that leg's controller, power and UART wire.")
+            self._send_stand_hold(gen, standing=True)
+        elif act is not None:
+            leg_id, kind, pose = act
+            self.get_logger().error(f"{LEG_NAMES[leg_id]} reports that it is {kind}, "
+                                    "which is not what it was told.")
+            if kind == 'off':
+                self.handle_recovery('ABORTED,%f,%f,%f' % pose, ports[leg_id])
+            elif not stopped:
+                self._send_stand_hold(gen, standing=True if standing or walking else None)
 
     def handle_pi_link_lost(self, line):
         """A Pico dropped its walking gait because it heard nothing from us for
@@ -1237,6 +1569,14 @@ class PiQuadrupedController(Node):
     def client_heartbeat_callback(self, msg):
         with self.serial_lock:
             self.client_seen_t = time.monotonic()
+
+    def client_ok(self):
+        """False when nobody is connected to a robot being driven manually."""
+        with self.serial_lock:
+            seen = self.client_seen_t
+            manual = self.current_mode == RobotMode.MANUAL
+        return not manual or (seen is not None
+                              and time.monotonic() - seen <= CLIENT_TIMEOUT_S)
 
     def check_client_link(self):
         """Settle to the stand pose if the robot is walking (or starting to) in
@@ -1538,8 +1878,8 @@ class PiQuadrupedController(Node):
         Boards repeat their announcement every 500ms until they receive a gait
         frame, so this works whether the Pi or the Picos powered up first.
         """
-        deadline = time.time() + timeout
-        while time.time() < deadline and len(self.port_by_leg) < len(self.ser_list):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline and len(self.port_by_leg) < len(self.ser_list):
             for s, line in self.read_pico_lines():
                 self.register_leg_announcement(s, line)
             time.sleep(0.02)
@@ -1585,15 +1925,32 @@ class PiQuadrupedController(Node):
                     return
                 self.current_mode = RobotMode.AUTONOMOUS
                 self.get_logger().info("Robot State Transited to: AUTONOMOUS_NAV")
-            else:
-                self.current_mode = RobotMode.MANUAL
-                self.nav_paused = False
-                self.get_logger().info("Robot State Transited to: MANUAL")
+                return
+        self._leave_autonomous()
+
+    def _leave_autonomous(self, rewind=False):
+        """Back to manual steering. A robot walking a route is brought to a
+        stand: carrying on would walk it straight ahead at full stride, on a
+        steering command left from before the route, right after someone pressed
+        stop. It walks again when Go is pressed."""
+        with self.serial_lock:
+            was_auto = self.current_mode == RobotMode.AUTONOMOUS
+            self.current_mode = RobotMode.MANUAL
+            self.nav_paused = False
+            if was_auto:
+                self.target_direction = 0
+                self.hold_cancel = True
+            moving = self.walking_enabled or self.walk_pending is not None
+            if rewind and self.nav_engine is not None:
+                self.nav_engine.reset_progress()
+        self.get_logger().info("Robot State Transited to: MANUAL")
+        if was_auto and moving:
+            self.settle_to_stand()
 
     def nav_cmd_callback(self, msg):
         """Route transport. 1 START (autonomous + rewind + unpause),
-        2 PAUSE (hold in place, stay autonomous), 3 STOP (back to manual +
-        rewind + unpause)."""
+        2 PAUSE (hold in place, stay autonomous), 3 STOP (stand still, back to
+        manual + rewind + unpause)."""
         cmd = int(msg.data)
         with self.serial_lock:
             if cmd == 1:
@@ -1609,12 +1966,8 @@ class PiQuadrupedController(Node):
             elif cmd == 2:
                 self.nav_paused = True
                 self.get_logger().info("NAV: pause (holding position)")
-            elif cmd == 3:
-                self.current_mode = RobotMode.MANUAL
-                self.nav_paused = False
-                if self.nav_engine is not None:
-                    self.nav_engine.reset_progress()
-                self.get_logger().info("NAV: stop (back to manual steering)")
+        if cmd == 3:
+            self._leave_autonomous(rewind=True)
 
     def avoid_callback(self, msg):
         """Dashboard toggle for vision obstacle avoidance.
@@ -1677,7 +2030,7 @@ class PiQuadrupedController(Node):
         msg.data = flat_angles
         self.joint_pub.publish(msg)
 
-    def send_entire_gait(self, angles_list, cycle=True):
+    def send_entire_gait(self, angles_list, cycle=True, gen=None, then=None, steer=False):
         """Hand off the path array safely to the background worker thread.
 
         cycle=True is the normal walking gait, phase-offset per leg and looped
@@ -1690,6 +2043,11 @@ class PiQuadrupedController(Node):
         overlong frame as a desynced stream and discards it wholesale, so
         oversizing is not a graceful degradation -- the move silently never
         happens. Better to log and skip than to believe it was sent.
+
+        gen: self.stop_gen when the move was decided; dropped if a Stop has come
+        since. steer: a steering update, dropped if the walk has ended since.
+        then: called under the lock once the frame is queued, for the state
+        change that goes with it, so no other thread can act in between.
         """
         if len(angles_list) > PICO_MAX_FRAMES:
             self.get_logger().error(
@@ -1699,59 +2057,107 @@ class PiQuadrupedController(Node):
             return False
         self.publish_joints(angles_list)
         with self.serial_lock:
+            if (gen is not None and gen != self.stop_gen) or (steer and not self.walking_enabled):
+                return False
             self.gait_update_queue = (angles_list, cycle)
+            self.last_was_stop = False
+            if not cycle:
+                self.motion_until = (time.monotonic()
+                                     + max(1, len(angles_list) - 1) * STEP_TICK_S + 0.2)
+                self.stop_pending.clear()   # Stand after a Stop: this move replaces it
+            if then is not None:
+                then()
             for leg_id in LEG_ORDER:
                 self.moved_since_home[leg_id] = True
         return True
 
     def handle_recovery(self, abort_payload, trigger_serial):
-        """Processes recovery calculations safely and hands off execution to the
-        background thread.
+        """Answers an ABORTED leg. Hands the frames to the background thread.
 
-        Policy: go to neutral, not freeze in place. The leg that aborted gets
-        its own Cartesian recovery path (get_recovery_gait, targeting x=y=0,
-        z=STAND_HEIGHT -- the same point as self.stand_pose). The other three
-        get sent directly to self.stand_pose too, so the robot isn't left
-        trying to walk on three legs while the fourth recovers.
+        Robot standing or walking: go to neutral, not freeze in place. The leg
+        that aborted gets its own Cartesian path back to x=y=0,
+        z=STAND_HEIGHT -- the same point as self.stand_pose. If the robot was
+        walking, the other three go directly to self.stand_pose too, so it is
+        not left trying to walk on three legs. That is a direct move, not a
+        ramp: their last POS report (up to 200 ms old) is not where a walking
+        leg is now, and walking poses stay close to the stand pose, so the jump
+        is small. Legs that are still on the Stand ramp are left to finish it;
+        the same direct move from there was up to 105 deg.
 
-        The other three legs were walking, so their last POS report (up to
-        200 ms old) is not where they are now, and this is not a smooth
-        Cartesian ramp like the Stand ramp. It's a direct single-target PID move, bounded by the same PWM limits
-        as any ordinary gait step; walking-gait poses stay close to stand_pose
-        by construction, so the jump is small next to the original HOME_POSE
-        one.
+        Robot not up (homing, stopped, a leg moved by hand): nothing moves. The
+        leg has already cut its own drive, and Stand starts it again. It used to
+        send every homed leg to the stand pose at full power here.
+
+        A leg that keeps aborting (RECOVERY_MAX) is left unpowered.
         """
         try:
             parts = abort_payload.split(',')
-            curr_roll, curr_pitch, curr_knee = float(parts[1]), float(parts[2]), float(parts[3])
-
-            # Calculate current Cartesian coordinates via Forward Kinematics
-            start_x, start_y, start_z = self.ik_engine.calculate_fk(curr_roll, curr_pitch, curr_knee)
-
-            # Generate path back to neutral home stance
-            recovery_gait = self.recovery_engine.get_recovery_gait(start_x, start_y, start_z)
-
-            with self.serial_lock:
-                # Homed legs only: an un-homed leg's angles are measured from an
-                # unknown zero, so the stand pose would send it somewhere random.
-                other_targets = [(leg_id, s) for leg_id, s in self.active_legs()
-                                  if s is not trigger_serial and self.homed.get(leg_id, False)
-                                  and self._link_ready(leg_id)]
+            curr = [float(v) for v in parts[1:4]]
+            if len(curr) != 3 or not all(math.isfinite(v) for v in curr):
+                raise ValueError(f"bad ABORTED line {abort_payload!r}")
+        except Exception as e:
+            self.get_logger().error(f"Error in recovery parsing: {e}")
+            return
+        now = time.monotonic()
+        with self.serial_lock:
+            trigger = next((l for l, s in self.port_by_leg.items() if s is trigger_serial), None)
+            was_moving = self.walking_enabled or self.walk_pending is not None
+            was_up = was_moving or self.standing
+            name = LEG_NAMES.get(trigger, 'An unidentified leg')
+            if self.current_activity == RobotActivity.RECOVERY:
+                return      # already recovering another leg; check_legs() comes back to this one
+            if not was_up:
+                verdict = 'idle'
+            else:
+                self.recovery_log = [(t, l) for t, l in self.recovery_log
+                                     if now - t <= RECOVERY_WINDOW_S]
+                self.recovery_log.append((now, trigger))
+                tries = sum(1 for _, l in self.recovery_log if l == trigger)
+                if (trigger is None or not self.homed.get(trigger, False)
+                        or not self._link_ready(trigger)):
+                    verdict = 'unusable'
+                elif tries > RECOVERY_MAX:
+                    verdict = 'faulted'
+                    self.faulted_legs.add(trigger)
+                else:
+                    verdict = 'recover'
                 for leg_id in LEG_ORDER:
                     self.moved_since_home[leg_id] = True
-            neutral_hold = [list(self.stand_pose) + [0.0]] * 2
-
-            # Stage details to background worker thread atomically
-            with self.serial_lock:
+                jobs = []
+                if was_moving:
+                    # Homed legs only: an un-homed leg's angles are measured from
+                    # an unknown zero, so the stand pose would send it anywhere.
+                    hold = [list(self.stand_pose) + [0.0]] * 2
+                    jobs = [(l, s, hold) for l, s in self.active_legs()
+                            if l != trigger and self.homed.get(l, False)
+                            and self._link_ready(l) and l not in self.deactivated_legs
+                            and l not in self.faulted_legs]
+                if verdict == 'recover':
+                    start = self.ik_engine.calculate_fk(*curr)
+                    jobs.append((trigger, trigger_serial,
+                                 self.recovery_engine.get_recovery_gait(*start)))
+                self.unacked.pop(trigger, None)
                 self.current_activity = RobotActivity.RECOVERY
-                self.emergency_queue = (trigger_serial, recovery_gait, other_targets, neutral_hold)
+                self.emergency_queue = (jobs, verdict == 'recover', self.stop_gen)
                 self.gait_update_queue = None  # Clear outstanding standard gait steps
                 self.walk_pending = None       # and a Go that had not started yet
                 self.standing = False
                 self.walking_enabled = False
-
-        except Exception as e:
-            self.get_logger().error(f"Error in recovery parsing: {e}")
+                self.last_was_stop = False
+                longest = max([len(path) for _, _, path in jobs] or [1])
+                self.motion_until = max(self.motion_until,
+                                        now + longest * STEP_TICK_S + 0.3)
+        if verdict == 'idle':
+            self.get_logger().error(
+                f"{name} switched its motors off (see the STALL or CONTACT before this). The "
+                "robot is not standing, so nothing was moved. Clear the leg, then press "
+                + ("Stand." if self.homed.get(trigger, False) else "Home."))
+        elif verdict != 'recover':
+            self.get_logger().error(
+                f"{name} "
+                + (f"aborted {tries} times in {RECOVERY_WINDOW_S:.0f} s and stays switched off."
+                   if verdict == 'faulted' else "aborted and cannot be driven; it stays switched off.")
+                + " Support the robot, press Stop and clear the jam.")
 
     def _link_ready(self, leg_id):
         """True once this leg's Pico has reported the firmware this Pi speaks.
@@ -1819,7 +2225,119 @@ class PiQuadrupedController(Node):
             except Exception:
                 pass
 
+    def _write_frame(self, leg_id, s, steps, end, seq, age_ms, start, gen, tries=0):
+        """Put one whole frame for one leg on the wire and watch for its ACK.
+        steps: 16-byte packed entries. The caller drains, then calls _arm_acks."""
+        entry = {'port': s, 'seq': seq, 'steps': steps, 'end': end,
+                 'cyclic': end == self.end_marker, 'start': start,
+                 'tries': tries, 'due': None, 'gen': gen}
+        with self.serial_lock:
+            if gen != self.stop_gen:
+                return                          # stopped since this was decided
+            self.unacked[leg_id] = entry        # before the bytes: the ACK is quick
+        s.reset_output_buffer()
+        fb = link_frame.FrameBuilder(seq, len(steps), age_ms)
+        s.write(link_frame.START_MARKER)
+        s.write(fb.header())
+        for step in steps:
+            s.write(fb.add(step))
+        s.write(end)
+        s.write(fb.trailer(end))
+
+    def _arm_acks(self, legs):
+        """The frames are on the legs' side now: start the clock on their ACKs."""
+        now = time.monotonic()
+        with self.serial_lock:
+            for leg_id in legs:
+                entry = self.unacked.get(leg_id)
+                if entry is not None and entry['due'] is None:
+                    entry['due'] = now + ACK_TIMEOUT_S
+
+    def _cycle_age_ms(self, num_steps, send_s):
+        """How far into the walking cycle the legs will be when a frame that
+        takes send_s to transmit has landed."""
+        if self.cycle_t0 is None:
+            return link_frame.AGE_UNKNOWN
+        period = num_steps * STEP_TICK_S
+        return int(((time.monotonic() + send_s - self.cycle_t0) % period) * 1000)
+
+    def _service_unanswered(self, now):
+        """Repeat one Stop or one frame that has not been answered in time.
+        True if it wrote something."""
+        relax, warn, resend, failed = [], [], None, None
+        with self.serial_lock:
+            if self.reid_started is None:
+                ports = dict(self.active_legs())
+                for leg_id, due in list(self.stop_pending.items()):
+                    if leg_id not in ports or now - self.stop_sent_t > STOP_GIVE_UP_S:
+                        del self.stop_pending[leg_id]
+                    elif now >= due:
+                        self.stop_pending[leg_id] = now + STOP_RETRY_S
+                        relax.append((leg_id, ports[leg_id]))
+                if (self.stop_pending and not self.stop_warned
+                        and now - self.stop_sent_t > STOP_WARN_S):
+                    self.stop_warned = True
+                    warn = [LEG_NAMES.get(l, str(l)) for l in self.stop_pending]
+            if not relax:
+                for leg_id, e in list(self.unacked.items()):
+                    if e['due'] is None or now < e['due']:
+                        continue
+                    limit = (RESEND_RETRIES if e['cyclic'] and not e['start']
+                             else FRAME_RETRIES)
+                    del self.unacked[leg_id]
+                    if e['tries'] >= limit:
+                        failed = (leg_id, e)
+                    else:
+                        resend = (leg_id, e)
+                    break
+        if warn:
+            self.get_logger().error(
+                f"{', '.join(warn)} has not confirmed Stop. Still repeating it: keep clear, "
+                "and cut the motor power if the leg is moving.")
+        if failed is not None:
+            leg_id, e = failed
+            self.get_logger().error(
+                f"{LEG_NAMES.get(leg_id, leg_id)} did not confirm a move after "
+                f"{e['tries'] + 1} tries. Check its UART wiring.")
+            self._delivery_failed(leg_id, e)
+            return False
+        for leg_id, s in relax:
+            try:
+                s.reset_output_buffer()
+                s.write(self.relax_marker)
+            except Exception as e:
+                print(f"Stop failed on {LEG_NAMES.get(leg_id, leg_id)}: {e}")
+        if resend is not None:
+            leg_id, e = resend
+            try:
+                n = len(e['steps'])
+                age = (self._cycle_age_ms(n, (16 * n + 26) * 10 / 115200.0)
+                       if e['cyclic'] else link_frame.AGE_UNKNOWN)
+                self._write_frame(leg_id, e['port'], e['steps'], e['end'], e['seq'], age,
+                                  e['start'], e['gen'], tries=e['tries'] + 1)
+                self._drain([(leg_id, e['port'])])
+                self._arm_acks([leg_id])
+            except Exception as err:
+                print(f"Resend failed on {LEG_NAMES.get(leg_id, leg_id)}: {err}")
+        return bool(relax) or resend is not None
+
     def _gait_serial_worker(self):
+        """Keeps the one thread that talks to the legs alive. If it died, neither a
+        Stop nor a heartbeat would reach them again."""
+        while self.is_running:
+            try:
+                self._serial_worker_loop()
+            except Exception as e:
+                self.get_logger().error(f"Serial worker restarted after an error: {e!r}")
+                with self.serial_lock:
+                    # A recovery it had already picked up is lost. Left at RECOVERY,
+                    # no later abort would be answered. Not standing: press Stand.
+                    if self.current_activity == RobotActivity.RECOVERY \
+                            and self.emergency_queue is None:
+                        self.current_activity = RobotActivity.NORMAL
+                time.sleep(0.05)
+
+    def _serial_worker_loop(self):
         local_gait = None
         cycle_this_gait = True
         last_heartbeat = 0.0
@@ -1827,8 +2345,10 @@ class PiQuadrupedController(Node):
         while self.is_running:
             recovery_job = None
             command_job = None
+            go_failed = None
 
             with self.serial_lock:
+                gen = self.stop_gen
                 state_check = self.current_activity
 
                 if state_check == RobotActivity.RECOVERY and self.emergency_queue is not None:
@@ -1845,13 +2365,27 @@ class PiQuadrupedController(Node):
                 elif (self.walk_pending is not None
                         and state_check == RobotActivity.NORMAL
                         and time.monotonic() >= self.walk_pending[0]):
-                    # Go's ramp has played out: start the walk. See
-                    # engage_walking for why this is not done there.
-                    local_gait, cycle_this_gait = self.walk_pending[1], True
-                    self.walk_pending = None
-                    self.walking_enabled = True
+                    # Go's ramp has played out: start the walk, once every leg is
+                    # measured at its place in it. See engage_walking for why
+                    # this is not done there.
+                    deadline, gait, entry_pose = self.walk_pending
+                    off = self._legs_off_target(entry_pose)
+                    if not off:
+                        local_gait, cycle_this_gait = gait, True
+                        self.walk_pending = None
+                        self.walking_enabled = True
+                        self.cycle_t0 = None
+                    elif time.monotonic() >= deadline + GO_ARRIVE_WAIT_S:
+                        self.walk_pending = None
+                        go_failed = off
 
             # --- Lock is now RELEASED ---
+
+            if go_failed is not None:
+                self.get_logger().error(
+                    f"Walk not started: {'; '.join(go_failed)}. Holding the stand pose.")
+                self._send_stand_hold(gen, standing=True)
+                continue
 
             if command_job is not None:
                 marker, cmd_targets = command_job
@@ -1865,49 +2399,33 @@ class PiQuadrupedController(Node):
                 continue
 
             if recovery_job is not None:
-                trigger_serial, recovery_gait, other_targets, neutral_hold = recovery_job
-
-                # The other three go to neutral first -- one 2-step one-shot
-                # frame each, no phase offsets (independent point moves, same
-                # reasoning as the startup/stand ramps).
-                for leg_id, s in other_targets:
+                jobs, recovered, job_gen = recovery_job
+                self.cycle_t0 = None
+                for leg_id, s, path in jobs:
                     try:
-                        s.reset_output_buffer()
-                        fb = link_frame.FrameBuilder(self.tx_seq.take(s.port), len(neutral_hold))
-                        s.write(b'\xAA\xAA')
-                        s.write(fb.header())
-                        for step in neutral_hold:
-                            s.write(fb.add(link_frame.pack_step(step)))
-                        s.write(self.oneshot_end_marker)
-                        s.write(fb.trailer(self.oneshot_end_marker))
+                        self._write_frame(leg_id, s, [link_frame.pack_step(p) for p in path],
+                                          self.oneshot_end_marker, self.tx_seq.take(s.port),
+                                          link_frame.AGE_UNKNOWN, True, job_gen)
                     except Exception as e:
-                        print(f"Neutral recovery move failed on {LEG_NAMES.get(leg_id, leg_id)}: {e}")
-
-                try:
-                    trigger_serial.reset_output_buffer()
-                    fb = link_frame.FrameBuilder(self.tx_seq.take(trigger_serial.port),
-                                                 len(recovery_gait))
-                    trigger_serial.write(b'\xAA\xAA')
-                    trigger_serial.write(fb.header())
-                    for step in recovery_gait:
-                        trigger_serial.write(fb.add(link_frame.pack_step(step)))
-                        time.sleep(0.01)
-                    trigger_serial.write(self.oneshot_end_marker)
-                    trigger_serial.write(fb.trailer(self.oneshot_end_marker))
-                except Exception as e:
-                    print(f"Serial transmission crash during recovery: {e}")
-
-                self._drain(other_targets + [(None, trigger_serial)])
+                        print(f"Recovery move failed on {LEG_NAMES.get(leg_id, leg_id)}: {e}")
+                self._drain([(leg_id, s) for leg_id, s, _ in jobs])
+                self._arm_acks([leg_id for leg_id, _, _ in jobs])
 
                 with self.serial_lock:
                     # Clears the RECOVERY activity only. The operating mode is
                     # a separate field now, so a stumble no longer silently
                     # drops the robot out of GPS navigation.
-                    self.current_activity = RobotActivity.NORMAL
-                    # All four legs are now at stand_pose -- Go re-arms the walk
-                    # with a fresh ramp, same as any other post-Stand start.
-                    self.standing = True
+                    if self.current_activity == RobotActivity.RECOVERY:
+                        self.current_activity = RobotActivity.NORMAL
+                        # On its way to the stand pose on all four legs: Go
+                        # re-arms the walk once they are there. Not standing if
+                        # a leg is un-homed or switched off.
+                        self.standing = recovered and all(self.homed.values())
                 local_gait = None
+                continue
+
+            if local_gait is None and self._service_unanswered(time.monotonic()):
+                # Not proof of life for the other legs: their heartbeat stays due.
                 continue
 
             if local_gait is None:
@@ -1955,9 +2473,11 @@ class PiQuadrupedController(Node):
                 # parked and the reset one must be left strictly alone.
                 deactivated |= {leg_id for leg_id, _ in targets
                                 if not self.homed.get(leg_id, False)}
-                # ...nor to one that has not confirmed it speaks link protocol 2.
+                # ...nor to one that has not confirmed it speaks link protocol 3,
+                # or that was given up on after repeated jams.
                 deactivated |= {leg_id for leg_id, _ in targets
                                 if not self._link_ready(leg_id)}
+                deactivated |= self.faulted_legs
             if not targets:
                 local_gait = None
                 continue
@@ -1969,17 +2489,39 @@ class PiQuadrupedController(Node):
             # per-tick loop below still runs and computes every leg's step
             # exactly as if nothing were deactivated.
             builders = {}       # leg id -> FrameBuilder for the frame being sent
+            sending = {}        # leg id -> its entry in self.unacked
+            t_send = time.monotonic()
+            if not cycle_this_gait:
+                self.cycle_t0 = None
+            starting = cycle_this_gait and self.cycle_t0 is None
+            age_ms = 0 if starting else self._cycle_age_ms(num_steps, self.frame_send_s)
             for leg_id, s in targets:
                 if leg_id in deactivated:
                     continue
                 try:
                     s.reset_output_buffer()
-                    fb = link_frame.FrameBuilder(self.tx_seq.take(s.port), num_steps)
+                    fb = link_frame.FrameBuilder(self.tx_seq.take(s.port), num_steps, age_ms)
                     s.write(b'\xAA\xAA')
                     s.write(fb.header())
                     builders[leg_id] = fb
+                    sending[leg_id] = {
+                        'port': s, 'seq': fb.seq, 'steps': [], 'cyclic': cycle_this_gait,
+                        'end': self.end_marker if cycle_this_gait else self.oneshot_end_marker,
+                        'start': starting or not cycle_this_gait, 'tries': 0,
+                        'due': None, 'gen': gen}
                 except Exception:
                     builders.pop(leg_id, None)
+            with self.serial_lock:
+                if gen == self.stop_gen:
+                    for leg_id, entry in sending.items():
+                        # An update for a leg that has not taken the previous
+                        # frame yet: it inherits that frame's retry count, and
+                        # its job of starting the leg.
+                        old = self.unacked.get(leg_id)
+                        if old and old['cyclic'] and cycle_this_gait:
+                            entry['start'] = entry['start'] or old['start']
+                            entry['tries'] = old['tries'] + 1
+                        self.unacked[leg_id] = entry
 
             is_multi_leg_format = isinstance(local_gait[0][0], (list, tuple))
 
@@ -2010,6 +2552,7 @@ class PiQuadrupedController(Node):
                     fb = builders.get(leg_id)
                     if leg_id in deactivated or fb is None:
                         continue
+                    sending[leg_id]['steps'].append(packed_data)
                     try:
                         s.write(fb.add(packed_data))
                     except Exception as e:
@@ -2029,11 +2572,17 @@ class PiQuadrupedController(Node):
                     pass
 
             self._drain(targets, deactivated)
+            landed = time.monotonic()
+            if starting:
+                self.cycle_t0 = landed
+            elif cycle_this_gait:
+                self.frame_send_s += 0.2 * ((landed - t_send) - self.frame_send_s)
+            self._arm_acks(sending)
 
-            # The Pico cycles the buffer on its own, so one clean frame is
-            # enough. Re-broadcasting would flush this frame mid-flight on the
-            # next pass (~22ms loop vs ~29.3ms wire time) and it would never
-            # arrive complete.
+            # The Pico cycles the buffer on its own, so one accepted frame is
+            # enough (a missing ACK resends it). Re-broadcasting would flush
+            # this frame mid-flight on the next pass (~22ms loop vs ~29.3ms wire
+            # time) and it would never arrive complete.
             local_gait = None
             cycle_this_gait = True
             # A frame counts as proof of life, so restart the heartbeat timer.
@@ -2247,12 +2796,12 @@ def main():
     # on the dashboard.
     LOW_VOLT_THRESHOLD = 4.75
     AUDIO_COOLDOWN = 10.0
-    last_power_check = time.time()
+    last_power_check = time.monotonic()
     last_audio_warning = 0
     # Pack warnings get their own cooldown, separate from the 5 V rail's.
     last_pack_warning = 0
     pack_cutoff_since = None
-    last_status_publish = time.time()
+    last_status_publish = time.monotonic()
 
     # Every blocking sensor read (IMU + compass over I2C, GPS UART drain, INA226
     # battery reads) runs on its own poller thread from here on. The control
@@ -2279,7 +2828,16 @@ def main():
     executor.add_node(controller)
     executor.add_node(streamer)
 
-    executor_thread = threading.Thread(target=executor.spin, daemon=True)
+    def spin():
+        # An exception ends spin(), and with it Stop. Start it again.
+        while rclpy.ok():
+            try:
+                executor.spin()
+            except Exception as e:
+                print(f"[ROS] executor restarted after an error: {e!r}")
+            time.sleep(0.05)
+
+    executor_thread = threading.Thread(target=spin, daemon=True)
     executor_thread.start()
     print("ROS 2 Unified Multi-Node Infrastructure Started")
 
@@ -2318,7 +2876,7 @@ def main():
     terrain_was_walking = False
     terrain_log = None
     last_oled_refresh = 0.0
-    # Wall time of the last gait frame handed to the worker -- see
+    # Time of the last gait frame handed to the worker -- see
     # MIN_GAIT_RESEND_S. 0.0 lets the first update go out immediately.
     last_gait_send = 0.0
     hold_gov = HoldStill(hold_after_s=HOLD_STILL_AFTER_S) if HOLD_STILL_AFTER_S else None
@@ -2336,11 +2894,111 @@ def main():
     # smooths anything.
     last_heading_t = 0.0
 
+    def handle_pico_line(s, line):
+        """Everything one line from a Pico can mean."""
+        controller.record_event_line(s, line)   # dashboard log only
+        if controller.register_leg_announcement(s, line):
+            return
+        if controller.record_motor_currents(line):
+            return
+        if controller.record_pack_voltage(line):
+            return
+        if controller.record_leg_pose(line):
+            return
+        if controller.record_link_stats(line):
+            return
+        if controller.record_frame_reply(line):
+            if line.startswith("RUNAWAY,") and audio_engine is not None:
+                audio_engine.play(os.path.join(WAV_DIR, "abort_sound.wav"))
+            return
+        if controller.handle_pi_link_lost(line):
+            return
+        if feet is not None and feet.handle_line(line):
+            return
+        if line.startswith("NOTHOMED,"):
+            # The Pico dropped a motion frame because it has no
+            # encoder zero (it reset, or was never homed).
+            _log_every("nothomed" + s.port,
+                       f"[PICO] {s.port}: refused a motion frame -- that leg "
+                       "is not homed. Stop, place it and home it.")
+            return
+        if line.startswith("FAULT,"):
+            # The Pico's main loop hit an exception. It has zeroed
+            # its PWMs and is about to reset; the POS lines that
+            # follow will show it un-homed and stop the walk.
+            print(f"[PICO FAULT] {s.port}: firmware exception -- that "
+                  f"controller is restarting. Read its USB console for the traceback.")
+            return
+        if line.startswith("CONTACT,"):
+            # Emitted just ahead of the ABORTED it causes: the
+            # Pico read a swing-phase current spike as its foot
+            # touching down early.
+            parts = line.split(',')
+            try:
+                leg = LEG_NAMES.get(int(parts[1]), parts[1])
+                joint = parts[2]
+            except (IndexError, ValueError):
+                leg, joint = s.port, '?'
+            print(f"[CONTACT] {leg}: early touchdown ({joint} current "
+                  f"spike mid-swing) -- recovering.")
+            return
+        if line.startswith("ADCFAULT,"):
+            print(f"[ADC] {s.port}: current-sense ADC reads as dead -- "
+                  f"that leg has no touchdown abort until it recovers.")
+            return
+        if controller.record_homed(line):
+            return
+        if line.startswith("STALL,"):
+            # Emitted just ahead of the ABORTED that actually drives
+            # recovery, and it is the only thing that says WHICH
+            # joint jammed and WHY the leg aborted -- CONTACT
+            # marks the other abort cause, an early touchdown.
+            # It used to fall through every branch here and vanish.
+            parts = line.split(',')
+            try:
+                leg = LEG_NAMES.get(int(parts[1]), parts[1])
+                joint = parts[2]
+            except (IndexError, ValueError):
+                leg, joint = s.port, '?'
+            print(f"[STALL] {leg}: {joint} joint jammed at full duty "
+                  f"-- drive cut, recovering. Check for a mechanical "
+                  f"obstruction before walking again.")
+            return
+        if line.startswith("ABORTED"):
+            print(f"Hardware Stall Warning on UART: {s.port}")
+            # A leg being placed by hand before Home may well give up; no alarm.
+            if audio_engine is not None and any(
+                    p is s and controller.homed.get(l) for l, p in controller.port_by_leg.items()):
+                audio_engine.play(os.path.join(WAV_DIR, "abort_sound.wav"))
+            controller.handle_recovery(line, s)
+
+    def service_legs():
+        """Read and act on everything the legs have sent, then the two checks
+        that can stop the robot. Also run when a pass of the control loop has
+        failed, so an exception in (say) the terrain code cannot leave an
+        ABORTED leg unanswered or a robot walking with nobody connected."""
+        for s, line in controller.read_pico_lines():
+            try:
+                handle_pico_line(s, line)
+            except Exception as e:
+                _log_every("line" + s.port, f"[RUNTIME WARNING] could not handle {line!r}: {e}")
+        # Dashboard / app link watchdog and re-identify (see methods).
+        controller.check_client_link()
+        controller.service_reidentify()
+        controller.check_legs()
+
+    # When the robot began to lean past TILT_STOP_DEG (None = it does not).
+    tipped_since = None
+    # When the control loop started failing (None = the last pass was fine).
+    loop_failing_since = None
+
     try:
         while rclpy.ok():
             try:
-                current_time = time.time()
-                controller.control_loop_t = time.monotonic()
+                # Monotonic, not wall time: the Pi has no battery clock, so NTP
+                # can step the wall clock by hours in the middle of a walk.
+                current_time = time.monotonic()
+                controller.control_loop_t = current_time
 
                 # Sensors are polled on their own threads now -- this is a dict
                 # copy, never a hardware call, so a hung I2C bus cannot stall
@@ -2464,7 +3122,22 @@ def main():
                         print("[LEVEL] Correction hit its limit without reducing the tilt "
                               f"(roll {roll_tilt:+.1f}, pitch {pitch_tilt:+.1f} deg). "
                               "Levelling is OFF until restart. Check the IMU axis signs "
-                              "(attitude_height_offsets) before trusting it again.")
+                              "(bench_imu_signs.py) before trusting it again.")
+
+                # Fallen over or picked up. A dead IMU reads 0, 0 and never trips it.
+                if max(abs(roll_tilt), abs(pitch_tilt)) <= TILT_STOP_DEG:
+                    tipped_since = None
+                elif tipped_since is None:
+                    tipped_since = current_time
+                controller.tipped = (tipped_since is not None
+                                     and current_time - tipped_since >= TILT_STOP_S)
+                if controller.tipped and (controller.walking_enabled
+                                          or controller.walk_pending is not None):
+                    print(f"[IMU] Leaning roll {roll_tilt:+.0f}, pitch {pitch_tilt:+.0f} deg: "
+                          "walk stopped, holding the stand pose.")
+                    if audio_engine is not None:
+                        audio_engine.play(os.path.join(WAV_DIR, "abort_sound.wav"))
+                    controller.settle_to_stand()
 
                 # Levelling is differential leg height, computed per leg inside
                 # build_gait via attitude_height_offsets -- there is no common
@@ -2488,7 +3161,8 @@ def main():
                     stride_scale = 0.0
                     _log_every("nav", "[NAV] Paused; holding position")
                 elif snap_mode == RobotMode.AUTONOMOUS:
-                    if not nav_s["has_fix"] or nav_s["age"] > 5.0 or fix_stale:
+                    if (not nav_s["has_fix"] or nav_s["age"] > 5.0 or fix_stale
+                            or (nav_s.get("hdop") or 0.0) > GPS_MAX_HDOP):
                         # Without a fix lat/lon are 0.0, which would produce a
                         # confident bearing from the Gulf of Guinea; a stale
                         # snapshot (nav poller wedged) or a latched-but-frozen
@@ -2571,9 +3245,14 @@ def main():
                 if terrain is not None:
                     walking_now = controller.walking_enabled
                     if walking_now and not terrain_was_walking:
-                        # New walk: forget the last one (the robot may have
-                        # been carried between trials) and start a new CSV.
-                        terrain.reset()
+                        # New walk, new CSV. The map is only forgotten if the
+                        # robot has been stopped since (it may have been carried
+                        # somewhere). After a stand-still it is still where it
+                        # was, and the hole that made it stop is now too close
+                        # for the camera to see again.
+                        if controller.terrain_stale:
+                            terrain.reset()
+                            controller.terrain_stale = False
                         if terrain_log_dir and terrain_log is None:
                             try:
                                 terrain_log = TerrainLog(terrain_log_dir, label=terrain_label)
@@ -2669,20 +3348,30 @@ def main():
                         gov_standing = controller.standing
                         gov_pending = controller.walk_pending is not None
                         gov_walking = controller.walking_enabled
+                    if controller.hold_cancel:
+                        controller.hold_cancel = False
+                        hold_gov.reset()
                     act = hold_gov.update(current_time, chosen_direction, stride_scale,
                                           gov_walking, gov_standing, gov_pending)
                     if act == "settle":
-                        ok = controller.request_stand()
+                        ok = controller.request_stand(auto=True)
                         hold_gov.settled(ok, current_time)
                         if ok:
                             print("[HOLD] Nothing to do: standing still.")
-                    elif act == "resume":
+                    elif act == "resume" and not controller.client_ok():
+                        # Nobody is connected any more: stay standing until Go.
+                        hold_gov.reset()
+                    elif act == "resume" and controller.stand_ready() is None:
                         ok = controller.engage_walking()
                         hold_gov.resumed(ok, current_time)
                         if ok:
                             print("[HOLD] Moving again: walking resumed.")
 
-                dir_delta = abs(chosen_direction - snap_last_dir) > 5
+                # What to send next on the way there: a hard turn is spread over
+                # a few frames instead of moving planted feet 7 cm in one tick.
+                next_direction, next_stride = controller.slew_command(
+                    chosen_direction, stride_scale, snap_last_dir, snap_last_stride)
+                dir_delta = abs(next_direction - snap_last_dir) > 5
                 # Compared on the accumulated CORRECTION, not the raw tilt: a
                 # new frame is only worth sending when what the legs are being
                 # asked to do has changed.
@@ -2691,7 +3380,7 @@ def main():
                 # Without this the robot could not halt for an obstacle while
                 # already pointing the right way -- the heading would not have
                 # changed, so nothing would trigger a resend.
-                stride_delta = abs(stride_scale - snap_last_stride) > 0.05
+                stride_delta = abs(next_stride - snap_last_stride) > 0.05
                 # A higher (or, once past the obstacle, lower again) swing is a
                 # new frame too.
                 swing_delta = abs(swing_height - snap_last_swing) > SWING_RESEND_CM
@@ -2716,17 +3405,17 @@ def main():
 
                     # Body-twist steering; the mapping lives in gait_for_command.
                     new_angles = controller.gait_for_command(
-                        chosen_direction, stride_scale,
+                        next_direction, next_stride,
                         roll_tilt=level_roll, pitch_tilt=level_pitch,
                         swing_height=swing_height)
-                    controller.send_entire_gait(new_angles)
+                    controller.send_entire_gait(new_angles, steer=True)
                     last_gait_send = current_time
 
                     with controller.serial_lock:
-                        controller.last_sent_direction = chosen_direction
+                        controller.last_sent_direction = next_direction
                         controller.last_sent_pitch = level_pitch
                         controller.last_sent_roll = level_roll
-                        controller.last_sent_stride_scale = stride_scale
+                        controller.last_sent_stride_scale = next_stride
                         controller.last_sent_swing = swing_height
 
                 if current_time - last_power_check > 1.0:
@@ -2770,93 +3459,10 @@ def main():
                         pack_cutoff_since = None
                     last_power_check = current_time
 
-                for s, line in controller.read_pico_lines():
-                    controller.record_event_line(s, line)   # dashboard log only
-                    if controller.register_leg_announcement(s, line):
-                        continue
-                    if controller.record_motor_currents(line):
-                        continue
-                    if controller.record_pack_voltage(line):
-                        continue
-                    if controller.record_leg_pose(line):
-                        continue
-                    if controller.record_link_stats(line):
-                        continue
-                    if controller.handle_pi_link_lost(line):
-                        continue
-                    if feet is not None and feet.handle_line(line):
-                        continue
-                    if line.startswith("NOTHOMED,"):
-                        # The Pico dropped a motion frame because it has no
-                        # encoder zero (it reset, or was never homed).
-                        _log_every("nothomed" + s.port,
-                                   f"[PICO] {s.port}: refused a motion frame -- that leg "
-                                   "is not homed. Stop, place it and home it.")
-                        continue
-                    if line.startswith("FAULT,"):
-                        # The Pico's main loop hit an exception. It has zeroed
-                        # its PWMs and is about to reset; the POS lines that
-                        # follow will show it un-homed and stop the walk.
-                        print(f"[PICO FAULT] {s.port}: firmware exception -- that "
-                              f"controller is restarting. Read its USB console for the traceback.")
-                        continue
-                    if line.startswith("CONTACT,"):
-                        # Emitted just ahead of the ABORTED it causes: the
-                        # Pico read a swing-phase current spike as its foot
-                        # touching down early.
-                        parts = line.split(',')
-                        try:
-                            leg = LEG_NAMES.get(int(parts[1]), parts[1])
-                            joint = parts[2]
-                        except (IndexError, ValueError):
-                            leg, joint = s.port, '?'
-                        print(f"[CONTACT] {leg}: early touchdown ({joint} current "
-                              f"spike mid-swing) -- recovering.")
-                        continue
-                    if line.startswith("ADCFAULT,"):
-                        print(f"[ADC] {s.port}: current-sense ADC reads as dead -- "
-                              f"that leg has no touchdown abort until it recovers.")
-                        continue
-                    if line.startswith("HOMED,"):
-                        try:
-                            homed_leg = int(line.split(',')[1])
-                            with controller.serial_lock:
-                                controller.homed[homed_leg] = True
-                                # Freshly placed and zeroed: HOME_POSE is where
-                                # this leg is until something moves it.
-                                controller.moved_since_home[homed_leg] = False
-                            print(f"{LEG_NAMES.get(homed_leg, homed_leg)} homed.")
-                        except (IndexError, ValueError):
-                            pass
-                        continue
-                    if line.startswith("STALL,"):
-                        # Emitted just ahead of the ABORTED that actually drives
-                        # recovery, and it is the only thing that says WHICH
-                        # joint jammed and WHY the leg aborted -- CONTACT
-                        # marks the other abort cause, an early touchdown.
-                        # It used to fall through every branch here and vanish.
-                        parts = line.split(',')
-                        try:
-                            leg = LEG_NAMES.get(int(parts[1]), parts[1])
-                            joint = parts[2]
-                        except (IndexError, ValueError):
-                            leg, joint = s.port, '?'
-                        print(f"[STALL] {leg}: {joint} joint jammed at full duty "
-                              f"-- drive cut, recovering. Check for a mechanical "
-                              f"obstruction before walking again.")
-                        continue
-                    if line.startswith("ABORTED"):
-                        print(f"Hardware Stall Warning on UART: {s.port}")
-                        if audio_engine is not None:
-                            audio_engine.play(os.path.join(WAV_DIR, "abort_sound.wav"))
-                        controller.handle_recovery(line, s)
+                service_legs()
 
                 if feet is not None and feet.has_data():
                     _log_every("feet", "[FEET] " + feet.summary(), every_s=30.0)
-
-                # Dashboard / app link watchdog and re-identify (see methods).
-                controller.check_client_link()
-                controller.service_reidentify()
 
                 if current_time - last_status_publish > 0.2:
                     # Read-only extras for the dashboard (see extra_readout).
@@ -2897,9 +3503,23 @@ def main():
                     if down:
                         _log_every("stalled", f"[SENSOR] poller(s) stalled: {', '.join(down)}", every_s=5.0)
 
+                loop_failing_since = None
                 time.sleep(0.01)
             except Exception as loop_err:
-                print(f"[RUNTIME WARNING] Iteration skipped due to error: {loop_err}")
+                _log_every("loop", f"[RUNTIME WARNING] Iteration skipped due to error: {loop_err!r}")
+                # Steering is not being updated. Keep answering the legs, and if
+                # it does not clear up, stop walking on the last command.
+                now = time.monotonic()
+                if loop_failing_since is None:
+                    loop_failing_since = now
+                try:
+                    service_legs()
+                    if controller.walking_enabled and now - loop_failing_since > LOOP_FAIL_STOP_S:
+                        print("[RUNTIME WARNING] The control loop keeps failing. Walk stopped, "
+                              "holding the stand pose.")
+                        controller.settle_to_stand()
+                except Exception as e:
+                    _log_every("loop2", f"[RUNTIME WARNING] leg service failed too: {e!r}")
                 time.sleep(0.01)
 
     except KeyboardInterrupt:

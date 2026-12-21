@@ -81,7 +81,7 @@ MOTOR_TAU = 0.025
 DT = 0.002                                          # physics and PID step
 STEP_TICK_S = 0.09                                  # one gait step (STEP_TICK_MS on the Picos)
 PACK_LOW_V, PACK_CUTOFF_V = 10.5, 9.9
-PICO_FW = 20261211
+PICO_FW = 20261224                                  # as pi5_main.EXPECTED_PICO_FW
 HOME_POSE = tuple(G.HOME_POSE)                      # (90, 0, 180) mechanical zero
 ORIGIN_LAT, ORIGIN_LON = 41.0, -74.1                # Saddle River area
 M_PER_DEG_LAT = 111320.0
@@ -275,7 +275,8 @@ TERRAIN_PRESETS = {
 STEP_MIN_CM = 4.0          # a rise of this much within 20 cm of range is a step
 STEP_BLOCK_CM = 14.0       # taller than the swing can clear
 ROUGH_MIN_CM = 1.2         # rms of the lane height about its fit
-MAX_SWING_CM = 13.0
+MAX_SWING_CM = 13.0        # NOT what the robot does: pi5_main caps the swing at 6 cm, so
+                           # ledges this sim walks over would stop the real robot
 
 
 def _smooth(x, lo, hi):

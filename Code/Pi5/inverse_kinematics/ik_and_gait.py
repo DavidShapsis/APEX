@@ -375,8 +375,9 @@ def attitude_height_offsets(roll_deg, pitch_deg, gain=0.6, limit_cm=4.0,
 
     Larger z means a more extended leg, which pushes that corner of the body up.
     A positive roll is taken as right-side-down and a positive pitch as nose-up;
-    if the BNO085 is mounted with either axis inverted, flip the sign here rather
-    than anywhere downstream.
+    if the BNO085 is mounted with either axis inverted, fix it with ROLL_SIGN /
+    PITCH_SIGN in imu.py, not here: the terrain map and the compass use the same
+    two numbers.
     """
     r = math.radians(max(-max_tilt_deg, min(max_tilt_deg, roll_deg)))
     p = math.radians(max(-max_tilt_deg, min(max_tilt_deg, pitch_deg)))
@@ -653,7 +654,52 @@ class RecoveryPath:
         return recovery_angles
 
 
-def cartesian_ramp(ik_computer, start_angles, target_angles, steps=40):
+# Free speed of each joint's motor, deg/s: only the ratio matters here. The knee
+# (188:1) is half as fast as roll and pitch, so its share of a ramp counts double.
+_RAMP_JOINT_SPEED = (360.0, 360.0, 180.0)
+
+
+def ramp_schedule(ik_computer, pairs, steps=40, fine=160):
+    """Fractions 0..1 along the straight foot path at which to take each ramp
+    entry, so that every tick asks about the same joint speed.
+
+    Equal steps along the path do not: near HOME_POSE the knee is almost
+    straight, where the first centimetre of foot travel takes 27.7 deg of knee --
+    308 deg/s in one 90 ms tick, against a 180 deg/s motor. pairs is
+    [(start, target), ...] for every leg in the ramp; one shared schedule keeps
+    the body level while the legs move together.
+    """
+    ends, seen = [], set()
+    for start, target in pairs:
+        key = (tuple(start[:3]), tuple(target[:3]))
+        if key not in seen:
+            seen.add(key)
+            ends.append((ik_computer.calculate_fk(*key[0]), ik_computer.calculate_fk(*key[1])))
+    # Sampled densely near both ends, where the joint angles change fastest.
+    ts = [(k / fine) ** 2 * (3.0 - 2.0 * k / fine) for k in range(fine + 1)]
+    cost, prev = [0.0], None
+    for t in ts:
+        now = []
+        for a, b in ends:
+            s = ik_computer.calculate(*(p + (q - p) * t for p, q in zip(a, b)))
+            now.append((s.roll, s.pitch, s.knee))
+        if prev is not None:
+            worst = max(abs(n - p) / v for leg_n, leg_p in zip(now, prev)
+                        for n, p, v in zip(leg_n, leg_p, _RAMP_JOINT_SPEED))
+            cost.append(cost[-1] + worst + 1e-9)
+        prev = now
+    out, k = [], 0
+    for i in range(steps + 1):
+        want = cost[-1] * i / steps
+        while k < fine - 1 and cost[k + 1] < want:
+            k += 1
+        f = (want - cost[k]) / (cost[k + 1] - cost[k])
+        out.append(ts[k] + (ts[k + 1] - ts[k]) * max(0.0, min(1.0, f)))
+    out[0], out[-1] = 0.0, 1.0
+    return out
+
+
+def cartesian_ramp(ik_computer, start_angles, target_angles, steps=40, schedule=None):
     """One-shot trajectory between two joint poses, interpolated in Cartesian
     space rather than angle space, so the foot travels a straight line instead
     of an arbitrary curve. Same pattern as RecoveryPath, generalized to any
@@ -666,12 +712,14 @@ def cartesian_ramp(ik_computer, start_angles, target_angles, steps=40):
     start_angles/target_angles only need to support the first three elements --
     a full gait-frame entry (`[roll, pitch, knee, is_swing]`) can be passed
     directly without the caller having to strip the swing flag first.
+
+    schedule: the steps+1 fractions from ramp_schedule(). None = equal steps.
     """
     sx, sy, sz = ik_computer.calculate_fk(*start_angles[:3])
     tx, ty, tz = ik_computer.calculate_fk(*target_angles[:3])
     out = []
     for i in range(steps + 1):
-        t = i / steps
+        t = i / steps if schedule is None else schedule[i]
         ik = ik_computer.calculate(x=sx + (tx - sx) * t,
                                    y=sy + (ty - sy) * t,
                                    z=sz + (tz - sz) * t)

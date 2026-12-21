@@ -25,6 +25,12 @@ except:
     from pi5_main import (PiQuadrupedController, RobotMode, RobotActivity,
                                main)
 
+def _put_at_stand(controller):
+    """Fresh position reports with every leg at the stand pose."""
+    for leg in controller.homed:
+        controller.leg_pose[leg] = (time.monotonic(), tuple(controller.stand_pose[:3]))
+
+
 class TestPi5QuadrupedSoftware(unittest.TestCase):
     
     @classmethod
@@ -87,6 +93,14 @@ class TestPi5QuadrupedSoftware(unittest.TestCase):
         ]
         controller.recovery_engine.get_recovery_gait = MagicMock(return_value=valid_recovery_coordinates)
         
+        # A standing robot whose leg on this port is homed: that is when a
+        # recovery is allowed to move anything.
+        from pi5_main import EXPECTED_PICO_FW
+        controller.port_by_leg = {0: mock_port}
+        controller.homed = {leg: True for leg in controller.homed}
+        controller.leg_fw[0] = EXPECTED_PICO_FW
+        controller.standing = True
+
         # Formulate a structured abort string matching what the Pico transmits on touchdown
         sample_abort_msg = "ABORTED,4.5,-2.1,12.8"
         
@@ -110,6 +124,7 @@ class TestPi5QuadrupedSoftware(unittest.TestCase):
         # terminator -- a recovery path must not be cycled by the Pico.
         mock_port.write.assert_any_call(b'\xAA\xAA')
         mock_port.write.assert_any_call(b'\xFE' * 16)
+        self.assertTrue(controller.standing)
         
         controller.close_hardware()
 
@@ -191,6 +206,8 @@ class TestPi5QuadrupedSoftware(unittest.TestCase):
                 controller.homed[leg] = True
                 controller.leg_fw[leg] = EXPECTED_PICO_FW   # Go needs every leg's firmware confirmed
             controller.standing = True
+            self.assertFalse(controller.engage_walking(), "no position reports: Go refused")
+            _put_at_stand(controller)
             controller.cmd_direction = 0
             controller.cmd_stride_scale = 0.0          # e.g. avoidance BLOCKED
             t0 = time.monotonic()
@@ -323,6 +340,209 @@ class TestPi5QuadrupedSoftware(unittest.TestCase):
             self.assertFalse(controller.walking_enabled)
         finally:
             controller.close_hardware()
+
+class TestSafetyFixes(unittest.TestCase):
+    """Logic behind the 2026-12-21 review fixes. system_sim.py runs the same
+    failures against the real Pico firmware."""
+
+    @classmethod
+    def setUpClass(cls):
+        if not rclpy.ok():
+            rclpy.init()
+
+    def setUp(self):
+        import pi5_main
+        self.P = pi5_main
+        with patch('serial.Serial', side_effect=lambda *a, **k: MagicMock()):
+            self.c = PiQuadrupedController()
+        c = self.c
+        c.port_by_leg = {leg: MagicMock(port=f'p{leg}') for leg in c.homed}
+        for leg in c.homed:
+            c.homed[leg] = True
+            c.leg_fw[leg] = pi5_main.EXPECTED_PICO_FW
+        _put_at_stand(c)
+
+    def tearDown(self):
+        self.c.close_hardware()
+
+    def writes(self, leg):
+        return [w.args[0] for w in self.c.port_by_leg[leg].write.call_args_list]
+
+    def test_go_needs_every_leg_at_the_stand_pose(self):
+        c = self.c
+        c.standing = True
+        self.assertIsNone(c.stand_ready())
+        c.leg_pose[1] = (time.monotonic(), (90.0, 0.0, 180.0))      # never left home
+        self.assertIn('Front-Right', c.stand_ready())
+        self.assertFalse(c.engage_walking())
+        _put_at_stand(c)
+        c.motion_until = time.monotonic() + 1.0
+        self.assertFalse(c.engage_walking(), "still on the Stand ramp")
+
+    def test_abort_while_not_standing_moves_nothing(self):
+        c = self.c
+        c.homed[3] = False
+        c.handle_recovery("ABORTED,0,0,-6", c.port_by_leg[3])
+        time.sleep(0.1)
+        self.assertFalse(c.standing)
+        for leg in range(4):
+            self.assertNotIn(b'\xAA\xAA', self.writes(leg))
+
+    def test_leg_that_keeps_aborting_is_given_up(self):
+        c = self.c
+        for _ in range(self.P.RECOVERY_MAX + 1):
+            self.assertEqual(c.faulted_legs, set())
+            c.standing = True
+            c.handle_recovery("ABORTED,-15,44,85", c.port_by_leg[2])
+            time.sleep(0.05)
+        self.assertEqual(c.faulted_legs, {2})
+        self.assertFalse(c.standing)
+        self.assertFalse(c.request_stand())
+        c.request_stop()
+        self.assertEqual(c.faulted_legs, set())
+
+    def test_stop_is_repeated_until_confirmed(self):
+        c = self.c
+        c.request_stop()
+        for leg in (0, 1, 2):
+            c.record_frame_reply(f"RELAXED,{leg}")
+        time.sleep(0.35)
+        n = [self.writes(leg).count(link_frame.RELAX_CMD) for leg in range(4)]
+        self.assertGreaterEqual(n[3], 3, n)
+        self.assertLessEqual(max(n[:3]), 2, n)
+        c.record_frame_reply("RELAXED,3")
+        self.assertEqual(c.stop_pending, {})
+
+    def test_frame_is_resent_until_acknowledged(self):
+        c = self.c
+        self.assertTrue(c.request_stand())
+        time.sleep(0.12)
+        seq = {leg: c.unacked[leg]['seq'] for leg in c.unacked}
+        for leg in (0, 2, 3):
+            c.record_frame_reply(f"ACK,{leg},{seq[leg]}")
+        time.sleep(0.4)
+        frames = [self.writes(leg).count(b'\xAA\xAA') for leg in range(4)]
+        self.assertGreaterEqual(frames[1], 3, frames)
+        self.assertLessEqual(max(frames[0], frames[2], frames[3]), 2, frames)
+
+    def test_nothing_is_sent_after_a_stop(self):
+        c = self.c
+        gen = c.stop_gen
+        c.request_stop()
+        hold = [[list(c.stand_pose) + [0.0]] * 4] * 2
+        self.assertFalse(c.send_entire_gait(hold, cycle=False, gen=gen),
+                         "a move decided before the Stop must be dropped")
+        self.assertFalse(c.send_entire_gait(hold, steer=True),
+                         "a steering update needs a walk to steer")
+        self.assertFalse(c.settle_to_stand())
+
+    def test_home_discards_the_old_position(self):
+        c = self.c
+        c.record_homed("HOMED,1")
+        self.assertNotIn(1, c.leg_pose)
+        self.assertEqual(c.stand_start_poses()[0][1], self.P.HOME_POSE)
+
+    def test_runaway_unhomes_the_leg(self):
+        c = self.c
+        c.standing = True
+        self.assertTrue(c.record_frame_reply("RUNAWAY,0,pitch"))
+        self.assertFalse(c.homed[0])
+        self.assertFalse(c.standing)
+
+    def test_leaving_a_route_stands_still(self):
+        c = self.c
+        c.current_mode = RobotMode.AUTONOMOUS
+        c.walking_enabled = True
+        c.target_direction = 45
+        c.nav_cmd_callback(MagicMock(data=3))
+        self.assertEqual(c.current_mode, RobotMode.MANUAL)
+        self.assertFalse(c.walking_enabled)
+        self.assertTrue(c.standing)
+        self.assertEqual(c.target_direction, 0)
+        self.assertTrue(c.hold_cancel)
+        c.walking_enabled = True                # already manual: keep walking
+        c.nav_mode_callback(MagicMock(data=False))
+        self.assertTrue(c.walking_enabled)
+
+    def test_serial_worker_survives_an_error(self):
+        c = self.c
+        c.command_queue.append(None)            # makes the worker raise
+        time.sleep(0.2)
+        c.request_stop()
+        time.sleep(0.2)
+        self.assertTrue(c.gait_worker_thread.is_alive())
+        for leg in range(4):
+            self.assertIn(link_frame.RELAX_CMD, self.writes(leg))
+
+    def test_error_during_a_recovery_does_not_block_the_next_one(self):
+        c = self.c
+        with c.serial_lock:
+            c.current_activity = RobotActivity.RECOVERY
+            c.emergency_queue = ()              # makes the worker raise
+        time.sleep(0.2)
+        self.assertEqual(c.current_activity, RobotActivity.NORMAL)
+
+    def test_damaged_line_is_dropped(self):
+        c = self.c
+        port = MagicMock(port='p9')
+        good = b"VBAT,0,12000"
+        check = 0
+        for b in good:
+            check ^= b
+        port.in_waiting = 1
+        port.read.side_effect = [good + b"*%02X\nVBAT,0,2000*%02X\nVBAT,0,2000\n" % (check, check)]
+        c.ser_list, c.rx_buffers = [port], [b'']
+        self.assertEqual([line for _, line in c.read_pico_lines()], ["VBAT,0,12000"])
+        port.in_waiting = 0
+        c.ser_list, c.rx_buffers = [], []
+
+    def test_silent_leg_stops_the_walk_but_not_a_deactivated_one(self):
+        c = self.c
+        for off, walking in (({1}, True), (set(), False)):
+            c.standing = c.walking_enabled = True
+            c.deactivated_legs = off
+            _put_at_stand(c)
+            t, pose = c.leg_pose[1]
+            c.leg_pose[1] = (t - 2 * self.P.LEG_SILENT_S, pose)
+            c.check_legs()
+            self.assertEqual(c.walking_enabled, walking)
+
+    def test_leg_that_missed_a_stop_is_stopped_again(self):
+        c = self.c
+        c.request_stop()
+        for leg in range(4):
+            c.record_frame_reply(f"RELAXED,{leg}")
+        time.sleep(0.1)
+        n = self.writes(2).count(link_frame.RELAX_CMD)
+        c.leg_state = {0: 0, 1: 0, 2: 2 | 4, 3: 0}
+        c.check_legs()
+        time.sleep(self.P.LEG_MISMATCH_S + 0.05)
+        c.check_legs()
+        time.sleep(0.1)
+        self.assertGreater(self.writes(2).count(link_frame.RELAX_CMD), n)
+        self.assertNotIn(b'\xAA\xAA', self.writes(2))
+
+    def test_steering_is_slewed(self):
+        step = PiQuadrupedController.slew_command
+        d, s, n = 0.0, 1.0, 0
+        while (d, s) != (-90.0, 0.0):
+            d2, s2 = step(-500, 0.0, d, s)
+            self.assertLessEqual(abs(d2 - d), self.P.SLEW_DIRECTION_DEG + 1e-9)
+            self.assertLessEqual(abs(s2 - s), self.P.SLEW_STRIDE + 1e-9)
+            d, s, n = d2, s2, n + 1
+            self.assertLess(n, 10)
+
+    def test_stand_ramp_is_within_motor_speed(self):
+        c = self.c
+        ramp = c.build_ramp(self.P.HOME_POSE, {leg: c.stand_pose for leg in range(4)})
+        self.assertEqual(len(ramp), self.P.RAMP_STEPS + 1)
+        for j, free in enumerate((360.0, 360.0, 180.0)):
+            worst = max(abs(b[0][j] - a[0][j]) for a, b in zip(ramp, ramp[1:]))
+            self.assertLess(worst / self.P.STEP_TICK_S, 0.5 * free, f"joint {j}")
+        for got, want in ((ramp[0][0], self.P.HOME_POSE), (ramp[-1][0], c.stand_pose)):
+            for a, b in zip(got, want):
+                self.assertAlmostEqual(a, b, places=1)
+
 
 if __name__ == '__main__':
     print("Executing standalone headless validation suite...")

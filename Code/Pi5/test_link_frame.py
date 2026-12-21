@@ -1,4 +1,4 @@
-"""Tests for link protocol 2 (link_frame.py) and its copy in the Pico firmware.
+"""Tests for link protocol 3 (link_frame.py) and its copy in the Pico firmware.
 
     python test_link_frame.py
 
@@ -43,19 +43,19 @@ def _pico_max_steps():
 
 def _parse(frame):
     """What the Pico does: returns (seq, steps, end) or None if it drops it."""
-    if frame[:2] != L.START_MARKER or len(frame) < 6:
+    if frame[:2] != L.START_MARKER or len(frame) < 8:
         return None
     seq, count = frame[2], frame[3]
-    need = 4 + 16 * (count + 1) + 2
+    need = 6 + 16 * (count + 1) + 2
     if count > L.MAX_FRAME_STEPS or len(frame) != need:
         return None
     body = frame[2:need - 2]
     if L.crc16(body) != struct.unpack('>H', frame[need - 2:])[0]:
         return None
-    end = frame[4 + 16 * count:4 + 16 * (count + 1)]
+    end = frame[6 + 16 * count:6 + 16 * (count + 1)]
     if end not in (L.END_CYCLE, L.END_ONESHOT):
         return None
-    steps = [struct.unpack('ffff', frame[4 + 16 * k:20 + 16 * k]) for k in range(count)]
+    steps = [struct.unpack('ffff', frame[6 + 16 * k:22 + 16 * k]) for k in range(count)]
     return seq, steps, end
 
 
@@ -94,6 +94,12 @@ class TestFrame(unittest.TestCase):
             out += fb.add(L.pack_step(s))
         out += L.END_CYCLE + fb.trailer(L.END_CYCLE)
         self.assertEqual(bytes(out), L.build_frame(9, self.STEPS, L.END_CYCLE))
+
+    def test_age_travels_in_the_header(self):
+        self.assertEqual(L.build_frame(1, self.STEPS, L.END_CYCLE, 1234)[4:6], b'\x04\xd2')
+        self.assertEqual(L.build_frame(1, self.STEPS, L.END_CYCLE)[4:6], b'\xff\xff')
+        with self.assertRaises(ValueError):
+            L.FrameBuilder(1, 1, 0x10000)
 
     def test_every_single_bit_flip_is_caught(self):
         fr = L.build_frame(3, self.STEPS, L.END_CYCLE)

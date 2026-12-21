@@ -212,7 +212,7 @@ class SensorHub:
 
     def power_snapshot(self, max_age=POWER_MAX_AGE):
         """{'voltage','current'}, or None if never read or older than max_age.
-        'current' is currently always None -- see _power_poll."""
+        'current' (amps) is None if the power object cannot read it."""
         with self._lock:
             s = dict(self._power)
         if s["voltage"] is None or (time.monotonic() - s["t"]) > max_age:

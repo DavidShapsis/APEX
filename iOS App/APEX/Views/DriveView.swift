@@ -199,6 +199,8 @@ struct DirectionSlider: View {
 @MainActor
 struct StartupCard: View {
     @Environment(RobotStore.self) private var store
+    /// The already homed leg whose Home button was pressed, while the question is up.
+    @State private var rehomeLeg: Int?
 
     var body: some View {
         let s = store.status
@@ -216,7 +218,8 @@ struct StartupCard: View {
             LazyVGrid(columns: [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)], spacing: 8) {
                 ForEach(0..<4, id: \.self) { leg in
                     Button {
-                        store.homeLeg(leg)
+                        // The first Home needs no question; homing again can move a good zero.
+                        if s.isHomed(leg) { rehomeLeg = leg } else { store.homeLeg(leg) }
                     } label: {
                         Text((s.isHomed(leg) ? "✓ " : "") + "Home " + Leg.names[leg])
                     }
@@ -224,6 +227,20 @@ struct StartupCard: View {
                     // The controller refuses Home while the robot is up.
                     .disabled(!live || s.isStanding || s.isWalking)
                 }
+            }
+            .alert(
+                "Home this leg again?",
+                isPresented: Binding(get: { rehomeLeg != nil }, set: { if !$0 { rehomeLeg = nil } }),
+                presenting: rehomeLeg
+            ) { leg in
+                Button("Home \(Leg.names[leg]) again", role: .destructive) { store.homeLeg(leg) }
+                Button("Cancel", role: .cancel) {}
+            } message: { leg in
+                Text("""
+                    \(Leg.names[leg]) is already homed, and Stop does not lose that. Homing again tells \
+                    the robot the leg is in the home pose NOW. If it is not, the next Stand moves it \
+                    wrongly. Is it in the home pose?
+                    """)
             }
             HStack(spacing: 8) {
                 Button("Stand") { store.stand() }

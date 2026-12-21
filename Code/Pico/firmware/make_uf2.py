@@ -27,12 +27,12 @@ def build_fs(code_dir, leg):
                 data = f.read().replace(b"\r\n", b"\n")
             with fs.open(name, "wb") as out:
                 out.write(data)
-    with fs.open("main.py", "w") as f:
-        f.write("import pico_main  # starts the leg controller (it runs its loop at import)\n")
-    with fs.open("leg_config.py", "w") as f:
-        f.write("# Per-board settings. LEG_ID is this board's leg. Add any setting from\n"
-                "# leg_config.example.py below, save, then reset the board.\n"
-                "LEG_ID = %d\n" % leg)
+    with fs.open("main.py", "wb") as f:
+        f.write(b"import pico_main  # starts the leg controller (it runs its loop at import)\n")
+    with fs.open("leg_config.py", "wb") as f:
+        f.write(b"# Per-board settings. LEG_ID is this board's leg. Add any setting from\n"
+                b"# leg_config.example.py below, save, then reset the board.\n"
+                b"LEG_ID = %d\n" % leg)
     return bytes(fs.context.buffer)
 
 

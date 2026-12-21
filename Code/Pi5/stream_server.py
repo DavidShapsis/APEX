@@ -13,7 +13,7 @@ import tof_preview
 LEG_NAMES = ['FL', 'FR', 'RR', 'RL']
 
 
-EVENT_KIND_NAMES = {1: 'stall', 2: 'contact', 3: 'aborted'}
+EVENT_KIND_NAMES = {1: 'stall', 2: 'contact', 3: 'aborted', 4: 'runaway'}
 JOINT_CODE_NAMES = {0: 'roll', 1: 'pitch', 2: 'knee'}
 
 
@@ -273,7 +273,13 @@ class RobodogStreamer(Node):
         return dashboard_page.render(nav_text, nav_btn_color)
 
     def set_direction(self):
-        self.current_direction = int(request.form.get('angle', 0))
+        try:
+            angle = int(request.form.get('angle', 0))
+        except ValueError:
+            return "angle must be a whole number of degrees", 400
+        if not -180 <= angle <= 180:
+            return "angle must be between -180 and 180", 400
+        self.current_direction = angle
         msg = Int32()
         msg.data = self.current_direction
         self.dir_pub.publish(msg)
@@ -649,13 +655,16 @@ class RobodogStreamer(Node):
         Validated here for a clean UI error; Navigator re-validates on the
         controller side because ROS messages can arrive from anywhere.
         """
-        payload = request.get_json(silent=True) or {}
-        raw = payload.get("waypoints", [])
+        payload = request.get_json(silent=True)
+        raw = payload.get("waypoints") if isinstance(payload, dict) else None
+        if not isinstance(raw, list):
+            return jsonify({"ok": False,
+                            "error": "Send {\"waypoints\": [[lat, lon], ...]}."}), 400
         clean, flat = [], []
         for pair in raw:
             try:
                 lat, lon = float(pair[0]), float(pair[1])
-            except (TypeError, ValueError, IndexError):
+            except (TypeError, ValueError, IndexError, KeyError):
                 return jsonify({"ok": False,
                                 "error": "Every point needs a numeric latitude and longitude."}), 400
             if not (-90.0 <= lat <= 90.0 and -180.0 <= lon <= 180.0):

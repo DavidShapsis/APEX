@@ -1,4 +1,5 @@
 import math
+import time
 from collections import deque
 from adafruit_bno08x.i2c import BNO08X_I2C
 
@@ -18,6 +19,25 @@ except ImportError:  # older layout
 import busio
 from adafruit_blinka.microcontroller.generic_linux.i2c import I2C as BlinkaI2C
 
+# Which way the board is mounted. Everything that uses the tilt -- levelling, the
+# ToF terrain map and the compass -- expects
+#     RIGHT SIDE DOWN = positive roll,   NOSE UP = positive pitch.
+# If bench_imu_signs.py says one of them is backwards, set it to -1.0 HERE and
+# nowhere else. Flipping it further along (in attitude_height_offsets, as older
+# notes said) would fix the levelling and leave the other two wrong.
+ROLL_SIGN = 1.0
+PITCH_SIGN = 1.0
+
+# The Adafruit driver keeps returning its last reading when the chip sends
+# nothing new, so a chip that has reset or hung looks like a robot that is
+# perfectly still. No new orientation report for SILENT_S counts as a failed
+# read (they normally come every 50 ms); the reports are then asked for again
+# every RESTART_EVERY_S, which is what brings back a chip that lost its settings
+# in a power dip.
+SILENT_S = 0.3
+RESTART_EVERY_S = 3.0
+
+
 class IMU:
     def __init__(self, sda_pin, scl_pin, bus_id=13, window_size=10):
         """CPython IMU Handler explicitly routing through hardware bus overrides."""
@@ -35,10 +55,23 @@ class IMU:
         else:
             self.i2c = busio.I2C(scl_pin, sda_pin, frequency=400000)
             
-        self.bno = BNO08X_I2C(self.i2c)
-        
-        self.bno.enable_feature(_REPORT_LINEAR_ACCEL)
+        # 0x4A normally, 0x4B when the board's address pad is set.
+        try:
+            self.bno = BNO08X_I2C(self.i2c)
+        except Exception as first:
+            try:
+                self.bno = BNO08X_I2C(self.i2c, address=0x4B)
+            except Exception:
+                raise first
+
         self.bno.enable_feature(_REPORT_ROTATION)
+        try:
+            self.bno.enable_feature(_REPORT_LINEAR_ACCEL)
+        except Exception as e:      # nothing on the robot needs it
+            print(f"[IMU] no linear acceleration reports: {e}")
+        self._last_quat = None      # the driver's reading object, see SILENT_S
+        self._last_new_t = time.monotonic()
+        self._last_restart_t = self._last_new_t
 
         # Roll/pitch are held as (sin, cos) pairs so the moving average survives
         # the +/-180 wrap; averaging the degree values directly does not.
@@ -66,16 +99,38 @@ class IMU:
 
         sinp = 2 * (real * j - k * i)
         pitch = math.degrees(math.asin(sinp)) if abs(sinp) < 1 else math.degrees(math.copysign(math.pi / 2, sinp))
-        return roll, pitch
+        return ROLL_SIGN * roll, PITCH_SIGN * pitch
+
+    def _is_silent(self, quat):
+        """True when the chip has stopped sending orientation reports. Each
+        report the driver parses is a new object, even with equal numbers."""
+        now = time.monotonic()
+        if quat is not None and quat is not self._last_quat:
+            self._last_quat = quat
+            self._last_new_t = now
+            return False
+        if now - self._last_new_t <= SILENT_S:
+            return False
+        # Averages of old readings must not mix with the next good one.
+        self.history_roll.clear()
+        self.history_pitch.clear()
+        if now - self._last_restart_t >= RESTART_EVERY_S:
+            self._last_restart_t = now
+            print("[IMU] no new reports from the BNO085, asking for them again")
+            self.bno.enable_feature(_REPORT_ROTATION)   # raises if it is not answering
+        return True
 
     def update(self):
         try:
             quat = self.bno.quaternion 
-            accel = self.bno.linear_acceleration
-            
-            if quat is None or accel is None:
-                return None 
-                
+            if self._is_silent(quat) or quat is None:
+                return None
+            try:
+                accel = self.bno.linear_acceleration
+            except Exception:
+                accel = None
+            accel = accel or (0.0, 0.0, 0.0)
+
             r, p = self._quat_to_pitch_roll(quat[0], quat[1], quat[2], quat[3])
             ax, ay, az = accel
 

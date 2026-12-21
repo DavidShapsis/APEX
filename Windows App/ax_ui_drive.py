@@ -5,7 +5,7 @@ import datetime
 import io
 import threading
 import tkinter as tk
-from tkinter import ttk
+from tkinter import messagebox, ttk
 
 from PIL import Image, ImageTk
 
@@ -25,6 +25,9 @@ STARTUP_INFO = ("Position each leg by hand (hip roll 90°, knee locked 180°, hi
                 "it when the robot is off the ground or supported.\n\nPressing STAND while WALKING stops the "
                 "walk and settles into the stand pose with the legs still powered. Use that, not STOP, to "
                 "halt a robot that is on its feet.")
+REHOME_TEXT = ("This leg is already homed, and Stop does not lose that. Homing again tells the robot the "
+               "leg is in the home pose NOW. If it is not, the next Stand moves it wrongly.\n\n"
+               "Is it in the home pose?")
 
 
 def enable(widget, on):
@@ -75,7 +78,7 @@ class ControlSet:
             for leg, name in enumerate(LEG_NAMES):
                 grid.columnconfigure(leg, weight=1, uniform="h")
                 btn = ttk.Button(grid, text="Home " + name, width=4,
-                                 command=lambda i=leg: app.command("/home_leg", {"leg": i}, "home leg"))
+                                 command=lambda i=leg: self._home(i))
                 btn.grid(row=0, column=leg, sticky="ew", padx=2)
                 self.home.append(btn)
         motion = frame(app, body)
@@ -90,6 +93,14 @@ class ControlSet:
         if not compact:
             self.hold = ttk.Button(body, text="Hold in place: off", command=self._toggle_hold)
             self.hold.pack(fill="x", padx=2, pady=(6, 0))
+
+    def _home(self, leg):
+        # The first Home needs no question; homing again can move a good zero.
+        if self.app.status["homed"][leg] == 1 and not messagebox.askyesno(
+                "Home {} again?".format(LEG_NAMES[leg]), REHOME_TEXT,
+                default="no", icon="warning", parent=self.app):
+            return
+        self.app.command("/home_leg", {"leg": leg}, "home leg")
 
     def _held(self):
         return ax_models.dig(self.app.state_doc, "robot", "manual_hold") is True

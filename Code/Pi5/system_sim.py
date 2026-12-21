@@ -90,6 +90,7 @@ JOINTS = (
 )
 VBAT_LEGS = (0, 2)           # which Picos' MCP3208 CH6 carries the pack divider
 
+_TICKS = 1 << 30             # period of MicroPython's ticks_ms / ticks_us
 QUAD_SEQ = (0, 1, 3, 2)      # (A<<1)|B for increasing count, matching _QUAD_TABLE
 
 
@@ -252,6 +253,10 @@ class Link:
         self.record_clean = False
         self.n_flipped = 0
         self.n_dropped = 0
+        # The same for what the Pico sends: flip probability per byte, and a
+        # function that may change or swallow a line.
+        self.back_flip_p = 0.0
+        self.pi_filter = None
 
     # Pi side
     def pi_write(self, data):
@@ -318,6 +323,11 @@ class Link:
     def pico_write(self, data):
         if isinstance(data, str):
             data = data.encode()
+        if self.pi_filter is not None:
+            data = self.pi_filter(data)
+        if self.back_flip_p > 0.0:
+            data = bytes(b ^ (1 << self.noise_rng.randrange(8))
+                         if self.noise_rng.random() < self.back_flip_p else b for b in data)
         with self.lock:
             self.to_pi += data
         return len(data)
@@ -382,7 +392,7 @@ class JointSim:
 
     def drive(self):
         hw = self.hw
-        if not hw.levels.get(self.en, 0):
+        if not hw.levels.get(self.en, 0) or not hw.sim.motor_power:
             return 0.0, 0.0, 0.0
         f = hw.pwm.get(self.rpwm, 0) / 65535.0
         b = hw.pwm.get(self.lpwm, 0) / 65535.0
@@ -439,6 +449,7 @@ class PicoSim:
         self.log = []
         self.touchdown = touchdown
         self.joints = [JointSim(self, spec, home) for spec, home in zip(JOINTS, G.HOME_POSE)]
+        self.extra_config = {}       # more leg_config.py settings for this board
         self.g = None                # the firmware's globals, once running
         self.thread = None
 
@@ -553,10 +564,12 @@ class PicoSim:
             hw.on_sleep(ms / 1000.0)
 
         return types.SimpleNamespace(
-            ticks_ms=lambda: int(_t() * 1000.0),
-            ticks_us=lambda: int(_t() * 1e6),
-            ticks_diff=lambda a, b: a - b,
-            ticks_add=lambda a, b: a + b,
+            # As on the chip: 30-bit counters that wrap (ticks_ms every 12 days,
+            # ticks_us every 18 minutes). Started so that both wrap mid-walk.
+            ticks_ms=lambda: (int(_t() * 1000.0) - 9000) & (_TICKS - 1),
+            ticks_us=lambda: (int(_t() * 1e6) - 8000000) & (_TICKS - 1),
+            ticks_diff=lambda a, b: ((a - b + _TICKS // 2) & (_TICKS - 1)) - _TICKS // 2,
+            ticks_add=lambda a, b: (a + b) & (_TICKS - 1),
             sleep_ms=sleep_ms,
             sleep_us=lambda us: hw.on_sleep(us / 1e6),
             sleep=lambda s: hw.on_sleep(s),
@@ -644,6 +657,8 @@ class PicoSim:
             cfg.TOUCHDOWN_AMPS = {"roll": a, "pitch": a, "knee": a}
         elif not self.touchdown:
             cfg.TOUCHDOWN_AMPS = {"roll": None, "pitch": None, "knee": None}
+        for k, v in self.extra_config.items():
+            setattr(cfg, k, v)
         mods['leg_config'] = cfg
         self.g = {'__builtins__': bi, '__name__': '__main__'}
         code = compile(src, path, 'exec')
@@ -787,6 +802,7 @@ class Sim:
         self._next_rec = 0.0
         self.pi_alive = True
         self.stride_override = None     # None = 1.0 (manual); 0.0 = hold, like BLOCKED / nav pause
+        self.motor_power = True         # False: e-stop pressed or motor battery unplugged
         self.client_alive = True        # a dashboard / app is polling (client heartbeat)
         self.ctl = None
         self.phase = ''
@@ -865,15 +881,22 @@ class Sim:
                 with c.serial_lock:
                     g_standing, g_walking = c.standing, c.walking_enabled
                     g_pending = c.walk_pending is not None
+                if c.hold_cancel:
+                    c.hold_cancel = False
+                    gov.reset()
                 act = gov.update(now, chosen_direction, stride_scale, g_walking, g_standing, g_pending)
                 if act == 'settle':
-                    ok = c.request_stand()
+                    ok = c.request_stand(auto=True)
                     gov.settled(ok, now)
                     self.note('HOLD: standing still' if ok else 'HOLD: settle refused')
-                elif act == 'resume':
+                elif act == 'resume' and not c.client_ok():
+                    gov.reset()
+                elif act == 'resume' and c.stand_ready() is None:
                     ok = c.engage_walking()
                     gov.resumed(ok, now)
                     self.note('HOLD: walking again' if ok else 'HOLD: resume refused')
+            chosen_direction, stride_scale = c.slew_command(
+                chosen_direction, stride_scale, snap_last_dir, snap_last_stride)
             dir_delta = abs(chosen_direction - snap_last_dir) > 5
             pitch_delta = abs(pitch_tilt - snap_last_pitch) > 1.5
             roll_delta = abs(roll_tilt - snap_last_roll) > 1.5
@@ -882,25 +905,8 @@ class Sim:
             if (c.walking_enabled and resend_due and hasattr(c, 'gait_for_command')
                     and (dir_delta or pitch_delta or roll_delta or stride_delta)):
                 c.send_entire_gait(c.gait_for_command(chosen_direction, stride_scale,
-                                                      roll_tilt=roll_tilt, pitch_tilt=pitch_tilt))
-                last_gait_send = now
-                with c.serial_lock:
-                    c.last_sent_direction = chosen_direction
-                    c.last_sent_pitch = pitch_tilt
-                    c.last_sent_roll = roll_tilt
-                    c.last_sent_stride_scale = stride_scale
-            elif (c.walking_enabled and resend_due
-                    and (dir_delta or pitch_delta or roll_delta or stride_delta)):
-                d = max(-90.0, min(90.0, float(chosen_direction)))
-                spin_frac = min(1.0, abs(d) / P.YAW_FULL_SPIN_DEG)
-                fwd_stride = 10.0 * stride_scale * (1.0 - spin_frac)
-                yaw_deg = -P.MAX_YAW_PER_CYCLE * spin_frac * math.copysign(1.0, d)
-                turn_frac = abs(yaw_deg) / P.MAX_YAW_PER_CYCLE
-                body_shift_cm = (P.BODY_SHIFT_CM
-                                 + (P.TURN_BODY_SHIFT_CM - P.BODY_SHIFT_CM) * turn_frac)
-                new_angles = c.build_gait(fwd_stride, yaw_deg, roll_tilt=roll_tilt,
-                                          pitch_tilt=pitch_tilt, body_shift_cm=body_shift_cm)
-                c.send_entire_gait(new_angles)
+                                                      roll_tilt=roll_tilt, pitch_tilt=pitch_tilt),
+                                   steer=True)
                 last_gait_send = now
                 with c.serial_lock:
                     c.last_sent_direction = chosen_direction
@@ -916,13 +922,14 @@ class Sim:
                     continue
                 # Handlers that exist in some versions of pi5_main and not others.
                 handled = False
-                for name in ('record_pack_voltage', 'record_leg_pose', 'handle_pi_link_lost'):
+                for name in ('record_pack_voltage', 'record_leg_pose', 'handle_pi_link_lost',
+                             'record_link_stats', 'record_frame_reply'):
                     fn = getattr(c, name, None)
                     if fn is not None and fn(line):
                         handled = True
                         break
                 if handled:
-                    if line.startswith('PILOST'):
+                    if line.startswith(('PILOST', 'JUMP', 'RUNAWAY')):
                         self.note(f'{s.port}: {line}')
                     continue
                 if line.startswith(('FAULT,', 'PILOST,', 'NOTHOMED,')):
@@ -930,10 +937,7 @@ class Sim:
                     continue
                 if line.startswith('HOMED,'):
                     leg = int(line.split(',')[1])
-                    with c.serial_lock:
-                        c.homed[leg] = True
-                        if hasattr(c, 'moved_since_home'):
-                            c.moved_since_home[leg] = False
+                    c.record_homed(line)
                     self.note(f'{G.LEG_NAMES[leg]} homed')
                     continue
                 if line.startswith(('STALL,', 'CONTACT,', 'ADCFAULT,', 'TDCAL,')):
@@ -949,6 +953,7 @@ class Sim:
             if hasattr(c, 'check_client_link'):
                 c.check_client_link()
                 c.service_reidentify()
+                c.check_legs()
             t.sleep(0.01)
 
     # --- physics + recording hooks (driver thread, everything parked) ----
@@ -1024,6 +1029,10 @@ class Sim:
     def stand(self):
         ok = self.ctl.request_stand()
         self.wait((self.P.RAMP_STEPS + 2) * self.P.STEP_TICK_S)
+        for _ in range(40):             # Go is refused until every leg is there
+            if not ok or self.ctl.stand_ready() is None:
+                break
+            self.wait(0.05)
         return ok
 
     def go(self, timeout=6.0):
@@ -1031,6 +1040,7 @@ class Sim:
         controllers blocked inside engage_walking for the ramp; newer ones
         return at once and start the walk from the serial worker.)"""
         if not self.ctl.engage_walking():
+            self.note('GO refused')
             return False
         for _ in range(int(timeout / 0.05)):
             if self.ctl.walking_enabled:
@@ -1712,47 +1722,59 @@ def scenario_go_after_hold(args):
     return sim
 
 
-def scenario_stall(args):
-    print('\n== stall: RL knee physically jammed for 6 s ==')
-    # Walking: jam the knee at 8 points spread over one 1.8 s stride, because
-    # whether a detector sees it depends on how much of the cycle the target
-    # sits away from the jammed angle. Then one standing case.
-    cases = [(True, k * 0.225) for k in range(8)] + [(False, 0.0)]
-    for walking, phase_s in cases:
-        marks = {}
+def _jam_case(joint, phase_s, direction=0, seconds=6.0, verbose=False):
+    """Jam one RL joint (0 roll, 1 pitch, 2 knee) phase_s into a stride, or standing
+    with one 15 deg knee move if phase_s is None. Returns (seconds until STALL or
+    None, % of the jam at full duty)."""
+    marks = {}
 
-        def body(sim):
-            sim.home_all()
-            sim.stand()
-            if walking:
-                sim.go()
-                sim.wait(2.0 + phase_s)
-            else:
-                sim.wait(1.0)
-                # A jam only matters if the joint is asked to move: lift RL a little.
-                tgt = list(sim.ctl.stand_pose)
-                tgt[2] += 15.0
-                frame = [[list(sim.ctl.stand_pose) + [0.0] if leg != G.LEG_RL else tgt + [0.0]
-                          for leg in G.LEG_ORDER] for _ in range(2)]
-            knee = sim.picos[G.LEG_RL].joints[2]
-            knee.jam = True
-            marks['t'] = sim.clock.now
-            if not walking:
-                sim.ctl.send_entire_gait(frame, cycle=False)
-            sim.wait(6.0)
-            knee.jam = False
+    def body(sim):
+        sim.home_all()
+        sim.stand()
+        if phase_s is not None:
+            sim.ctl.target_direction = direction
+            sim.go()
+            sim.wait(2.0 + phase_s)
+        else:
             sim.wait(1.0)
-        sim = Sim(touchdown=False, verbose=args.verbose)
-        sim.run_scenario(body)
-        rows = [legs[G.LEG_RL] for t, _, legs in sim.rec if marks['t'] < t < marks['t'] + 6.0]
-        sat = 100.0 * sum(abs(r['duty'][2]) > 0.98 for r in rows) / max(1, len(rows))
-        hits = [t - marks['t'] for t, m in sim.events if 'STALL' in m and t > marks['t']]
-        label = (f'walking, jam at +{phase_s:.2f} s' if walking else 'standing, one 15 deg move')
-        print(f'  {label:26s}: knee at full duty {sat:3.0f}% of the jam -> '
-              + (f'STALL after {hits[0]:.2f} s' if hits else 'NO STALL DETECTED'))
-    print('  A jam the detector misses keeps the motor at full stall current for that share')
-    print('  of every stride, indefinitely.')
-    return None
+        jammed = sim.picos[G.LEG_RL].joints[joint]
+        jammed.jam = True
+        marks['t'] = sim.clock.now
+        if phase_s is None:
+            # A jam only matters if the joint is asked to move: lift RL a little.
+            tgt = list(sim.ctl.stand_pose)
+            tgt[2] += 15.0
+            sim.ctl.send_entire_gait([[(tgt if leg == G.LEG_RL else list(sim.ctl.stand_pose)) + [0.0]
+                                       for leg in G.LEG_ORDER] for _ in range(2)], cycle=False)
+        while sim.clock.now < marks['t'] + seconds and not any(
+                'STALL' in m and t > marks['t'] for t, m in sim.events):
+            sim.wait(0.1)
+        marks['end'] = sim.clock.now
+        jammed.jam = False
+        sim.wait(0.5)
+    sim = Sim(touchdown=False, verbose=verbose)
+    sim.run_scenario(body)
+    rows = [legs[G.LEG_RL] for t, _, legs in sim.rec if marks['t'] < t < marks['end']]
+    sat = 100.0 * sum(abs(r['duty'][joint]) > 0.98 for r in rows) / max(1, len(rows))
+    hits = [t - marks['t'] for t, m in sim.events if 'STALL' in m and t > marks['t']]
+    return (hits[0] if hits else None), sat
+
+
+def scenario_stall(args):
+    # Whether a detector sees a jam depends on where in the stride it happens, so
+    # the knee is jammed at 8 points of it and the other joints at two each.
+    cases = [(2, k * 0.225) for k in range(8)] + [(1, 0.3), (1, 1.2), (0, 0.3), (0, 1.2), (2, None)]
+    checks = []
+    for joint, phase_s in cases:
+        hit, sat = _jam_case(joint, phase_s, verbose=args.verbose)
+        name = ('roll', 'pitch', 'knee')[joint]
+        where = 'standing, one 15 deg move' if phase_s is None else f'walking, jam at +{phase_s:.2f} s'
+        checks.append((f'{name}, {where}: ' + (f'STALL after {hit:.1f} s' if hit is not None else
+                       f'not noticed, at full duty {sat:.0f}% of the time'), hit is not None))
+    print('\n== stall: one RL joint physically jammed ==')
+    for name, ok in checks:
+        print(f'  [{"PASS" if ok else "FAIL"}] {name}')
+    return types.SimpleNamespace(checks_ok=all(ok for _, ok in checks))
 
 
 def _reset_pico(p):
@@ -1991,16 +2013,16 @@ def _clean_frames(clean, v2=True):
             continue
         j = i + 2
         if v2:
-            if j + 2 > n:
+            if j + 4 > n:
                 break
             count = clean[j + 1]
-            end = j + 2 + 16 * (count + 1)
+            end = j + 4 + 16 * (count + 1)
             if end + 2 > n:
                 break
             body = bytes(clean[j:end])
             crc = (clean[end] << 8) | clean[end + 1]
             if link_frame.crc16(body) == crc:
-                steps = tuple(struct.unpack('<4f', body[2 + 16 * k:18 + 16 * k]) for k in range(count))
+                steps = tuple(struct.unpack('<4f', body[4 + 16 * k:20 + 16 * k]) for k in range(count))
                 out.add(tuple(tuple(round(v, 4) for v in st) for st in steps))
             i = end + 2
         else:
@@ -2051,7 +2073,7 @@ def scenario_link_corruption(args):
             s.ctl.target_direction = 0
         s.wait(2.0)
     sim.run_scenario(body)
-    print(f'\n== link-corruption: {"protocol 2 (seq+CRC)" if v2 else "old protocol (no check)"}, '
+    print(f'\n== link-corruption: {"protocol 3 (seq+CRC+ACK)" if v2 else "old protocol (no check)"}, '
           f'flip {flip:g}/byte, drop {drop:g}/byte, 16 s walking ==')
     bad_total = 0
     for k, leg in enumerate(legs):
@@ -2067,6 +2089,7 @@ def scenario_link_corruption(args):
     print(f'  RESULT: {"PASS" if bad_total == 0 else "FAIL"}  ({bad_total} corrupted gait(s) reached a motor loop)')
     _print_events(sim)
     sim.rogue = bad_total
+    sim.checks_ok = bad_total == 0
     return sim
 
 
@@ -2211,7 +2234,726 @@ def scenario_hold_still(args):
     return sim
 
 
+# ---------------------------------------------------------------------------
+# Failures found in the 2026-12-21 review. Each one used to move the robot when
+# it should not have; the numbers in the docstrings are from before the fix.
+# ---------------------------------------------------------------------------
+
+def _finish(sim, title, checks):
+    print(f'\n== {title} ==')
+    for name, ok in checks:
+        print(f'  [{"PASS" if ok else "FAIL"}] {name}')
+    sim.checks_ok = all(ok for _, ok in checks)
+    print(f'  RESULT: {"PASS" if sim.checks_ok else "FAIL"}')
+    _print_events(sim)
+    for t, m in SIM_LOG:
+        if 'ERROR' in m:
+            print(f'    t={t:7.3f}  {m[:150]}')
+    return sim
+
+
+def _worst_error(sim, t0, t1=1e9, legs=None):
+    """Largest target-minus-measured angle (deg) on any driven joint in t0..t1."""
+    worst = 0.0
+    for t, _, rec in sim.rec:
+        if t0 <= t <= t1:
+            for leg, L in rec.items():
+                if (legs is None or leg in legs) and L['powered'] and not L['aborted']:
+                    worst = max([worst] + [abs(a - b) for a, b in zip(L['tgt'], L['fw'])
+                                           if math.isfinite(a - b)])
+    return worst
+
+
+def _foot_travel(sim, t0, t1=1e9):
+    """Furthest any foot got (cm) from where it was at t0, in t0..t1."""
+    base, far = None, 0.0
+    for t, _, rec in sim.rec:
+        if t0 <= t <= t1:
+            base = base or {leg: L['foot'] for leg, L in rec.items()}
+            far = max([far] + [math.dist(L['foot'], base[leg]) for leg, L in rec.items()])
+    return far
+
+
+def _out_of_step(sim, t0, t1):
+    """% of the time in t0..t1 that the four legs are not on the same gait tick.
+    A few percent is normal: the boards tick a few ms apart."""
+    n = bad = 0
+    for t, _, rec in sim.rec:
+        if t0 <= t <= t1:
+            n += 1
+            bad += len({L['idx'] for L in rec.values()}) > 1
+    return 100.0 * bad / max(1, n)
+
+
+def scenario_abort_homing(args):
+    """A leg aborts while the legs are still being homed. Every homed leg used to
+    be sent to the stand pose at full power (77 cm of foot travel)."""
+    m = {}
+
+    def body(sim):
+        assert sim.ctl.identify_legs(timeout=5)
+        for leg in (G.LEG_FL, G.LEG_FR, G.LEG_RR):
+            sim.ctl.request_home_leg(leg)
+        sim.wait(1.5)
+        m['t'] = sim.clock.now
+        knee = sim.picos[G.LEG_RL].joints[2]    # held 6 deg off, by hand
+        knee.theta -= 6.0
+        knee.jam = True
+        sim.wait(4.0)
+        m['standing'] = sim.ctl.standing
+    sim = Sim(touchdown=False, verbose=args.verbose)
+    sim.run_scenario(body)
+    travel = max(math.dist(a, b) for leg in (G.LEG_FL, G.LEG_FR, G.LEG_RR)
+                 for a, b in [(next(r for t, _, r in sim.rec if t >= m['t'])[leg]['foot'],
+                               sim.rec[-1][2][leg]['foot'])])
+    return _finish(sim, 'abort-homing: an un-homed leg stalls while the others are homed', [
+        ('the leg did abort', any('ABORTED' in e for _, e in sim.events)),
+        (f'the homed legs did not move ({travel:.1f} cm)', travel < 0.5),
+        ('the Pi does not think it is standing', not m['standing'])])
+
+
+def scenario_stand_after_home(args):
+    """Stand pressed right behind Home. The Pi ramped from the last position
+    report, measured from the zero Home had just replaced (179 deg off)."""
+    m = {}
+
+    def body(sim):
+        assert sim.ctl.identify_legs(timeout=5)
+        sim.wait_fw_confirmed()
+        for leg in G.LEG_ORDER:
+            sim.ctl.request_home_leg(leg)
+        while not all(sim.ctl.homed.values()):
+            sim.wait(0.005)
+        m['t'] = sim.clock.now
+        m['ok'] = sim.ctl.request_stand()
+        sim.wait(5.0)
+        m['ready'] = sim.ctl.stand_ready()
+    sim = Sim(touchdown=False, verbose=args.verbose)
+    sim.run_scenario(body)
+    worst = _worst_error(sim, m['t'])
+    return _finish(sim, 'stand-after-home: Stand within milliseconds of Home', [
+        ('Stand accepted', m['ok']), (f'smooth ({worst:.1f} deg worst error)', worst < 10.0),
+        ('standing afterwards', m['ready'] is None)])
+
+
+def scenario_go_early(args):
+    """Go pressed while the robot is still standing up (98.8 deg slam)."""
+    m = {}
+
+    def body(sim):
+        sim.home_all()
+        m['t'] = sim.clock.now
+        sim.ctl.request_stand()
+        sim.wait(0.5)
+        m['early'] = sim.ctl.engage_walking()
+        sim.wait(1.5)
+        m['late'] = sim.ctl.engage_walking()
+        sim.wait(3.0)
+        m['then'] = sim.go()
+        sim.wait(2.0)
+    sim = Sim(touchdown=False, verbose=args.verbose)
+    sim.run_scenario(body)
+    worst = _worst_error(sim, m['t'])
+    return _finish(sim, 'go-early: Go 0.5 s and 2 s into the Stand ramp', [
+        ('both early presses refused', not m['early'] and not m['late']),
+        ('Go works once it is standing', m['then']),
+        (f'no slam ({worst:.1f} deg worst error)', worst < 15.0)])
+
+
+def scenario_lost_stand(args):
+    """One leg's Stand frame is lost on the wire. The Pi thought it was standing
+    and Go drove that leg 105 deg at full power."""
+    m = {}
+
+    def body(sim):
+        sim.home_all()
+        link = sim.links[G.LEG_FR]
+        m['t'] = sim.clock.now
+        link.drop_p = 1.0
+        sim.ctl.request_stand()
+        sim.wait(0.25)
+        link.drop_p = 0.0
+        sim.wait(5.0)
+        m['ready'] = sim.ctl.stand_ready()
+        m['go'] = sim.go()
+        sim.wait(2.0)
+        # and a link that stays dead: Go must notice
+        sim.ctl.request_stop()
+        sim.wait(1.5)
+        for leg in G.LEG_ORDER:
+            sim.ctl.request_home_leg(leg)
+        sim.wait(0.5)
+        m['t1'] = sim.clock.now
+        link.drop_p = 1.0
+        sim.ctl.request_stand()
+        sim.wait(6.0)
+        m['dead_go'] = sim.ctl.engage_walking()
+    sim = Sim(touchdown=False, verbose=args.verbose)
+    sim.run_scenario(body)
+    worst = _worst_error(sim, m['t'], m['t1'])
+    return _finish(sim, "lost-stand: one leg's Stand frame never arrives", [
+        ('the frame was resent and the leg stood up', m['ready'] is None),
+        ('Go accepted after that', m['go']), (f'no slam ({worst:.1f} deg worst error)', worst < 15.0),
+        ('with that link dead for good, Go is refused', not m['dead_go'])])
+
+
+def scenario_lost_walk(args):
+    """One leg's first walking frame is lost. It used to join on the next steering
+    update, out of step for the rest of the walk."""
+    m = {}
+
+    def body(sim):
+        sim.home_all()
+        assert sim.stand()
+        sim.wait(1.0)
+        assert sim.ctl.engage_walking()
+        link = sim.links[G.LEG_FR]
+        while sim.ctl.walk_pending is not None:
+            if sim.ctl.walk_pending[0] - sim.vtime.monotonic() < 0.03:
+                link.drop_p = 1.0
+            sim.wait(0.005)
+        sim.wait(0.15)
+        link.drop_p = 0.0
+        sim.wait(1.0)
+        m['t0'] = sim.clock.now
+        sim.wait(3.0)
+        m['t1'] = sim.clock.now
+        sim.ctl.target_direction = 10
+        sim.wait(6.0)
+        m['t2'] = sim.clock.now
+        m['walking'] = sim.ctl.walking_enabled
+        # The same again with a link that never recovers: call the walk off.
+        sim.ctl.request_stand()
+        sim.wait(2.0)
+        assert sim.ctl.engage_walking()
+        while sim.ctl.walk_pending is not None:
+            if sim.ctl.walk_pending[0] - sim.vtime.monotonic() < 0.03:
+                link.drop_p = 1.0
+            sim.wait(0.005)
+        sim.wait(2.0)
+        m['called_off'] = not sim.ctl.walking_enabled
+    sim = Sim(touchdown=False, verbose=args.verbose)
+    sim.run_scenario(body)
+    a, b = _out_of_step(sim, m['t0'], m['t1']), _out_of_step(sim, m['t1'], m['t2'])
+    return _finish(sim, "lost-walk: one leg's first walking frame never arrives", [
+        ('still walking', m['walking']),
+        (f'legs in step ({a:.0f}% and, after steering, {b:.0f}% of samples off)', a < 25 and b < 25),
+        ('leg that never answers: walk called off', m['called_off'])])
+
+
+def scenario_stop_lost(args):
+    """Stop is corrupted on the way to one leg. That leg walked on by itself while
+    the other three went limp and the Pi said stopped."""
+    m = {}
+
+    def body(sim):
+        sim.home_all()
+        assert sim.stand() and sim.go()
+        sim.wait(2.0)
+        link = sim.links[G.LEG_FR]
+        link.flip_p = 1.0
+        sim.ctl.request_stop()
+        sim.wait(0.3)
+        link.flip_p = 0.0
+        sim.wait(0.3)
+        m['powered'] = [bool(sim.picos[leg].fw('powered')) for leg in G.LEG_ORDER]
+        m['waiting'] = dict(sim.ctl.stop_pending)
+        sim.wait(1.0)
+        m['stand'] = sim.ctl.request_stand()    # still usable afterwards
+        sim.wait(5.0)
+        m['ready'] = sim.ctl.stand_ready()
+        # One leg never answers: repeating its Stop must not starve the others.
+        link.flip_p = 1.0
+        sim.ctl.request_stop()
+        sim.wait(3.0)
+        m['alone'] = [leg for leg in G.LEG_ORDER if leg != G.LEG_FR and sim.picos[leg].fw('pi_lost')]
+    sim = Sim(touchdown=False, verbose=args.verbose)
+    sim.run_scenario(body)
+    return _finish(sim, 'stop-lost: Stop garbled to one leg for 0.3 s, mid-walk', [
+        ('every leg off 0.3 s after the link came back', not any(m['powered'])),
+        ('every leg confirmed it', not m['waiting']),
+        ('Stand works afterwards', m['stand'] and m['ready'] is None),
+        ('a leg that never answers does not cost the others their heartbeat', not m['alone'])])
+
+
+def scenario_stop_races(args):
+    """Stop pressed at many different moments of a steering update, a Stand and a
+    Go, with a noisy link: nothing may power a leg up again after it."""
+    m = {'bad': [], 'n': 0}
+
+    def body(sim):
+        rng = random.Random(3)
+        sim.home_all()
+        for k in range(12):
+            for link in sim.links.values():
+                link.flip_p = 0.0
+            assert sim.ctl.request_stand()
+            if k % 3 == 0:
+                sim.wait(rng.uniform(0.0, 0.25))        # during the Stand frame
+            else:
+                sim.wait(4.2)
+                sim.ctl.engage_walking()
+                if k % 3 == 1:
+                    sim.wait(3.6 + rng.uniform(0.0, 0.5))   # around the walk's start
+                else:
+                    sim.wait(4.5)
+                    sim.ctl.target_direction = 40 if k % 2 else -40
+                    sim.wait(rng.uniform(0.0, 0.3))         # during a steering frame
+            for link in sim.links.values():
+                link.flip_p = 2e-3
+            sim.ctl.request_stop()
+            sim.wait(0.6)
+            for _ in range(20):
+                if any(sim.picos[leg].fw('powered') for leg in G.LEG_ORDER):
+                    m['bad'].append(k)
+                    break
+                sim.wait(0.02)
+            m['n'] += 1
+    sim = Sim(touchdown=False, verbose=args.verbose)
+    sim.run_scenario(body)
+    return _finish(sim, 'stop-races: 12 Stops at awkward moments on a noisy link', [
+        (f'all {m["n"]} Stops stuck (failed: {m["bad"]})', m['n'] == 12 and not m['bad'])])
+
+
+def scenario_runaway(args):
+    """One pitch encoder has A and B swapped: the joint drives away from its
+    target. It turned 1266 deg and never tripped anything."""
+    checks = []
+    for reverse in (False, True):
+        m = {}
+
+        def body(sim):
+            sim.home_all()
+            sim.ctl.request_stand()
+            sim.wait(4.0)
+            m['homed'] = sim.ctl.homed[G.LEG_FL]
+            m['go'] = sim.ctl.engage_walking()
+        sim = Sim(touchdown=False, verbose=args.verbose)
+        joint = sim.picos[G.LEG_FL].joints[1]
+        joint.enc_a, joint.enc_b = joint.enc_b, joint.enc_a
+        sim.picos[G.LEG_FL].extra_config = {'PITCH_REVERSE': reverse}
+        sim.run_scenario(body)
+        far = max(abs(r[G.LEG_FL]['true'][1]) for _, _, r in sim.rec)
+        checks += [(f'PITCH_REVERSE={reverse}: cut off after {far:.0f} deg', far < 60),
+                   (f'PITCH_REVERSE={reverse}: leg no longer counts as homed, Go refused',
+                    not m['homed'] and not m['go'])]
+    return _finish(sim, 'runaway: encoder A/B swapped on one joint', checks)
+
+
+def scenario_dead_encoder(args):
+    """One pitch encoder stops counting. STALL, recovery and STALL again went on
+    for ever, turning the joint 1056 deg in the first two tries."""
+    m = {}
+
+    def body(sim):
+        sim.home_all()
+        pico, joint = sim.picos[G.LEG_FL], sim.picos[G.LEG_FL].joints[1]
+        pico.irq.pop(joint.enc_a, None)
+        pico.irq.pop(joint.enc_b, None)
+        sim.ctl.request_stand()
+        sim.wait(12.0)
+        m['t'] = sim.clock.now
+        m['stalls'] = sum('STALL' in e for _, e in sim.events)
+        sim.wait(4.0)
+        m['more'] = sum('STALL' in e for _, e in sim.events) - m['stalls']
+        m['standing'] = sim.ctl.standing
+        m['stand'] = sim.ctl.request_stand()
+    sim = Sim(touchdown=False, verbose=args.verbose)
+    sim.run_scenario(body)
+    far = max(abs(r[G.LEG_FL]['true'][1]) for _, _, r in sim.rec)
+    return _finish(sim, 'dead-encoder: no counts from one joint', [
+        (f'given up after {m["stalls"]} stalls', 1 <= m['stalls'] <= 3 and m['more'] == 0),
+        (f'joint turned {far:.0f} deg in all', far < 600),
+        ('Stand refused until Stop', not m['standing'] and not m['stand'])])
+
+
+def scenario_nav_stop(args):
+    """NAV Stop, NAV MODE off, and Stand, each pressed while the robot stands
+    still on a hold. It used to walk off again 0.4 s later with no Go."""
+    checks = []
+    for name in ('NAV Stop', 'NAV MODE off', 'Stand', 'NAV Stop while walking'):
+        m = {}
+
+        def body(sim):
+            P, c = sim.P, sim.ctl
+            sim.home_all()
+            assert sim.stand() and sim.go()
+            sim.wait(1.0)
+            auto = name.startswith('NAV')
+            if auto:
+                c.current_mode = P.RobotMode.AUTONOMOUS
+            if 'walking' not in name:
+                sim.stride_override = 0.0
+                sim.wait(5.0)
+                m['held'] = c.standing and not c.walking_enabled
+            else:
+                m['held'] = True
+            msg = types.SimpleNamespace(data=3)
+            if name.startswith('NAV Stop'):
+                c.nav_cmd_callback(msg)
+            elif auto:
+                msg.data = False
+                c.nav_mode_callback(msg)
+            else:
+                c.stand_callback(types.SimpleNamespace(data=True))
+            sim.stride_override = None
+            sim.wait(5.0)
+            m['after'] = c.standing and not c.walking_enabled and c.walk_pending is None
+            m['go'] = sim.go()
+        sim = Sim(touchdown=False, verbose=args.verbose)
+        sim.run_scenario(body)
+        checks += [(f'{name}: stays standing', m['held'] and m['after']),
+                   (f'{name}: Go still works', m['go'])]
+    return _finish(sim, 'nav-stop: nothing walks again without Go', checks)
+
+
+def _kill_pico(p):
+    """The board loses power: nothing runs, nothing is sent, the PWMs go low."""
+    p.killed = True
+    for pin in p.pwm:
+        p.pwm[pin] = 0
+
+
+def scenario_leg_silent(args):
+    """One Pico loses power, or its wire to the Pi breaks, in the middle of a
+    straight walk. Nothing is being sent to the legs, so nothing noticed."""
+    checks = []
+    for name in ('Pico dead', 'reply wire broken'):
+        m = {}
+
+        def body(sim):
+            sim.home_all()
+            assert sim.stand() and sim.go()
+            sim.wait(2.0)
+            m['t0'] = sim.clock.now
+            if name == 'Pico dead':
+                _kill_pico(sim.picos[G.LEG_FR])
+            else:
+                sim.links[G.LEG_FR].pi_filter = lambda data: b''
+            for _ in range(500):
+                if not sim.ctl.walking_enabled:
+                    break
+                sim.wait(0.01)
+            m['stopped'] = sim.clock.now - m['t0']
+            m['walking'] = sim.ctl.walking_enabled
+            sim.wait(1.5)
+            m['go'] = sim.ctl.engage_walking()
+            legs = [sim.picos[l] for l in G.LEG_ORDER if l != G.LEG_FR]
+            m['still'] = all(not p.fw('cycle_buffer') for p in legs)
+        sim = Sim(touchdown=False, verbose=args.verbose)
+        sim.run_scenario(body)
+        checks += [(f"{name}: walk stopped after {m['stopped']:.1f} s", not m['walking']),
+                   (f'{name}: the other three stand still', m['still']),
+                   (f'{name}: Go refused', not m['go'])]
+    return _finish(sim, 'leg-silent: a leg controller goes quiet mid-walk', checks)
+
+
+def scenario_lost_reports(args):
+    """A leg's one-time fault message is garbled on its way to the Pi."""
+    checks = []
+    for name in ('ABORTED', 'PILOST'):
+        m = {}
+
+        def body(sim):
+            sim.home_all()
+            assert sim.stand() and sim.go()
+            sim.wait(2.0)
+            p, link = sim.picos[G.LEG_FR], sim.links[G.LEG_FR]
+
+            def swallow(data):
+                text = data if isinstance(data, bytes) else data.encode()
+                return b'' if text.startswith((name.encode(), b'STALL')) else data
+            link.pi_filter = swallow
+            t0 = sim.clock.now
+            if name == 'ABORTED':
+                p.joints[2].jam = True
+                while not p.fw('has_aborted') and sim.clock.now - t0 < 12:
+                    sim.wait(0.02)
+            else:
+                link.drop_p = 1.0
+                while not p.fw('pi_lost') and sim.clock.now - t0 < 12:
+                    sim.wait(0.02)
+                link.drop_p = 0.0
+            m['fault'] = sim.clock.now
+            for _ in range(500):
+                if not sim.ctl.walking_enabled:
+                    break
+                sim.wait(0.01)
+            m['stopped'] = sim.clock.now - m['fault']
+            m['walking'] = sim.ctl.walking_enabled
+        sim = Sim(touchdown=False, verbose=args.verbose)
+        sim.run_scenario(body)
+        checks.append((f"{name} lost: walk stopped {m['stopped']:.1f} s after it", not m['walking']))
+    return _finish(sim, 'lost-reports: the Pi never hears that a leg gave up', checks)
+
+
+def scenario_noisy_reports(args):
+    """Line noise on what the legs send, 1 bit error per 1000 bytes, for 25 s."""
+    m = {'falls': 0}
+
+    def body(sim):
+        sim.home_all()
+        assert sim.stand() and sim.go()
+        for link in sim.links.values():
+            link.back_flip_p = 1e-3
+        for i in range(25):
+            sim.ctl.target_direction = 20 * (i % 5 - 2)
+            sim.wait(1.0)
+            m['falls'] += not sim.ctl.walking_enabled
+        m['walking'] = sim.ctl.walking_enabled
+        m['homed'] = all(sim.ctl.homed.values())
+        m['errors'] = dict(sim.ctl.enc_errors)
+        sim.ctl.request_stop()
+        sim.wait(0.5)
+        m['off'] = all(not p.fw('powered') for p in sim.picos.values())
+    sim = Sim(touchdown=False, verbose=args.verbose)
+    sim.run_scenario(body)
+    return _finish(sim, 'noisy-reports: line noise from the legs to the Pi', [
+        ('still walking, never stopped for nothing', m['walking'] and not m['falls']),
+        ('every leg still counts as homed', m['homed']),
+        (f"no made-up encoder errors ({sorted(m['errors'].values())})", not any(m['errors'].values())),
+        ('Stop works', m['off'])])
+
+
+def scenario_power_cut(args):
+    """Motor power is cut (e-stop) mid-walk or standing and comes back later. The
+    Picos and the Pi keep running, so the legs must not lunge when it returns."""
+    checks = []
+    for name, walk, off_s in (('walking, off 0.3 s', True, 0.3), ('walking, off 1 s', True, 1.0),
+                              ('walking, off 4 s', True, 4.0), ('walking, off 15 s', True, 15.0),
+                              ('standing, off 15 s', False, 15.0),
+                              ('standing up, off 0.4 s', None, 0.4)):
+        m = {}
+
+        def body(sim):
+            sim.home_all()
+            if walk is None:
+                assert sim.ctl.request_stand()
+                sim.wait(1.5)
+            else:
+                assert sim.stand()
+                if walk:
+                    assert sim.go()
+                sim.wait(2.0)
+            sim.motor_power = False
+            sim.wait(off_s)
+            m['t'] = sim.clock.now
+            m['before'] = (sim.ctl.walking_enabled, sim.ctl.standing, dict(sim.ctl.homed))
+            sim.motor_power = True
+            sim.wait(4.0)
+            m['after'] = (sim.ctl.walking_enabled, sim.ctl.standing)
+            m['faulted'] = sorted(sim.ctl.faulted_legs)
+        sim = Sim(touchdown=False, verbose=args.verbose)
+        sim.run_scenario(body)
+        rows = [r for r in sim.rec if r[0] >= m['t']]
+        lunge = max(math.dist(rows[0][2][l]['foot'], r[2][l]['foot'])
+                    for l in G.LEG_ORDER for r in rows if r[0] <= m['t'] + 0.3)
+        # The same measure on the undisturbed walk before the cut: a normal swing.
+        cut = m['t'] - off_s
+        normal = [r for r in sim.rec if cut - 1.5 <= r[0] < cut]
+        usual = max([math.dist(a[2][l]['foot'], b[2][l]['foot']) for l in G.LEG_ORDER
+                     for a, b in zip(normal, normal[150:])]) if walk else 0.0
+        travel = _foot_travel(sim, m['t'])
+        print(f'  {name}: before {m["before"]}, after {m["after"]}, given up {m["faulted"]}, '
+              f'feet move {lunge:.1f} cm in the first 0.3 s, {travel:.1f} in all (normal walking: {usual:.1f})')
+        if walk is None:
+            err = _worst_error(sim, m['t'] - off_s)
+            checks.append((f'{name}: the ramp waits for the legs ({err:.0f} deg ahead at most)', err < 30))
+        else:
+            checks.append((f'{name}: no lunge ({lunge:.1f} cm in 0.3 s)', lunge < max(6.0, usual * 1.15)))
+        if off_s >= 15:
+            checks.append((f'{name}: does not start walking by itself', not m['after'][0]))
+    return _finish(sim, 'power-cut: motor power lost and restored', checks)
+
+
+def _chaos_run(seed, seconds, verbose=False):
+    """Random button presses and random faults, against rules that must always hold.
+    Returns the list of broken rules (empty = good)."""
+    rng = random.Random(seed)
+    bad, trace = [], []
+    sim = Sim(touchdown=False, verbose=verbose, seed=seed)
+
+    def body(sim):
+        P, c = sim.P, sim.ctl
+        msg = types.SimpleNamespace
+        c.nav_engine = types.SimpleNamespace(get_waypoints=lambda: [(1, 1)], reset_progress=lambda: None)
+        state = {'last': '-', 'stopped': False}   # stopped: and not homed since
+
+        def say(what):
+            state['last'] = what
+            trace.append(f'{sim.clock.now:.1f} {what}')
+
+        def place_and_home():
+            """What a person does: Stop, legs into the home pose, Home."""
+            c.request_stop()
+            sim.wait(0.3)
+            for p in sim.picos.values():
+                for j, home in zip(p.joints, G.HOME_POSE):
+                    j.theta, j.omega = home, 0.0
+            sim.wait(0.3)
+            for leg in G.LEG_ORDER:
+                c.request_home_leg(leg)
+            state['stopped'] = False    # Home powers a leg again, to hold it there
+            sim.wait(0.6)
+
+        def heal():
+            sim.motor_power = sim.client_alive = True
+            for link in sim.links.values():
+                link.drop_p = link.flip_p = link.back_flip_p = 0.0
+                link.pi_filter = None
+            for p in sim.picos.values():
+                for j in p.joints:
+                    j.jam = False
+
+        def fault():
+            leg = rng.choice(G.LEG_ORDER)
+            p, link = sim.picos[leg], sim.links[leg]
+            kind = rng.choice(('jam', 'jam', 'wire', 'noise', 'reply', 'reset', 'power', 'client', 'pi-stall'))
+            say(f'FAULT {kind} {G.LEG_NAMES[leg]}')
+            if kind == 'jam':
+                rng.choice(p.joints).jam = True
+            elif kind == 'wire':
+                link.drop_p = 1.0
+            elif kind == 'noise':
+                for l in sim.links.values():
+                    l.flip_p = l.back_flip_p = 2e-3
+            elif kind == 'reply':
+                link.pi_filter = lambda data: b''
+            elif kind == 'reset':
+                _reset_pico(p)
+                state['stopped'] = False    # it boots holding its position
+            elif kind == 'power':
+                sim.motor_power = False
+            elif kind == 'client':
+                sim.client_alive = False
+            else:
+                sim.pi_alive = False
+                sim.wait(rng.uniform(0.3, 2.5))
+                sim.pi_alive = True
+            sim.wait(rng.uniform(0.1, 3.0))
+            heal()
+            say('healed')
+
+        def press():
+            what = rng.choice(('stand', 'stand', 'go', 'go', 'go', 'stop', 'steer', 'steer', 'hold',
+                               'nav', 'navstop', 'home', 'reid', 'block'))
+            say(what)
+            if what == 'stand':
+                c.stand_callback(msg(data=True))
+                state['stopped'] = state['stopped'] and not c.standing
+            elif what == 'go':
+                c.go_callback(msg(data=True))
+            elif what == 'stop':
+                c.stop_callback(msg(data=True))
+                state['stopped'] = True
+            elif what == 'steer':
+                c.direction_callback(msg(data=rng.randint(-90, 90)))
+            elif what == 'hold':
+                c.manual_hold_callback(msg(data=rng.random() < 0.4))
+            elif what == 'nav':
+                c.nav_cmd_callback(msg(data=1))
+            elif what == 'navstop':
+                c.nav_cmd_callback(msg(data=3))
+            elif what == 'home':
+                if not (c.standing or c.walking_enabled or c.walk_pending):
+                    place_and_home()
+            elif what == 'reid':
+                c.reidentify_callback(msg(data=True))
+            else:
+                sim.stride_override = rng.choice((None, None, 0.0))
+
+        def rules():
+            """Checked with every wire healthy and time to settle since the last event."""
+            now = f'{sim.clock.now:.1f} after "{state["last"]}"'
+            up = c.walking_enabled or c.standing or c.walk_pending is not None
+            for leg, p in sim.picos.items():
+                name = G.LEG_NAMES[leg]
+                playing = bool(p.fw('gait_buffer')) and p.fw('cycle_buffer') and not p.fw('has_aborted')
+                if playing and not c.walking_enabled:
+                    bad.append(f'{now}: {name} walks although the Pi stopped it')
+                if c.walking_enabled and not playing:
+                    bad.append(f'{now}: walking without {name}')
+                if state['stopped'] and not up and p.fw('powered'):
+                    bad.append(f'{now}: {name} still powered after Stop')
+            if not c.gait_worker_thread.is_alive():
+                bad.append(f'{now}: the serial worker died')
+
+        sim.home_all()
+        end = sim.clock.now + seconds
+        while sim.clock.now < end:
+            if rng.random() < 0.3:
+                fault()
+            else:
+                press()
+            sim.wait(rng.choice((0.05, 0.3, 1.0, 2.5, 5.0)))
+            if rng.random() < 0.5 and state['last'] != 'home':
+                sim.wait(2.5)       # give every timeout and retry the time it is allowed
+                rules()
+        # Whatever happened, a person must be able to get it walking again.
+        say('final recovery')
+        heal()
+        c.nav_cmd_callback(msg(data=3))
+        c.manual_hold, sim.stride_override = False, None
+        sim.wait(4.0)
+        place_and_home()
+        if not c.request_stand():
+            bad.append(f'cannot stand after everything is repaired: {SIM_LOG[-1]}')
+            return
+        sim.wait(5.0)
+        if not sim.go():
+            bad.append(f'cannot walk after everything is repaired: {SIM_LOG[-1]}')
+        sim.wait(3.0)
+        rules()
+    sim.run_scenario(body)
+    # Slam: a homed, driven leg told to be far from where it is.
+    for t, _, legs in sim.rec:
+        for leg, L in legs.items():
+            off = max(abs(a - b) for a, b in zip(L['tgt'], L['fw']))
+            if L['powered'] and not L['aborted'] and off > 36 and L['buflen']:
+                bad.append(f'{t:.1f}: {G.LEG_NAMES[leg]} driven {off:.0f} deg away from where it is')
+                break
+        else:
+            continue
+        break
+    for t, m in sim.events:
+        if 'crash' in m:
+            bad.append(f'{t:.1f}: {m}')
+    if any('restarted after an error' in m for _, m in SIM_LOG):
+        bad.append('the serial worker hit an error')
+    if bad:
+        print(f'  seed {seed}:', *bad[:6], sep='\n      ')
+        if verbose:
+            print('      ' + ' | '.join(trace))
+    return bad
+
+
+def scenario_chaos(args):
+    """Random presses and faults. --seed N repeats one run; default is 3 of them."""
+    seeds = [args.seed] if args.seed is not None else [1, 2, 3]
+    checks = [(f'seed {s}: every rule held', not _chaos_run(s, 45.0, args.verbose)) for s in seeds]
+    out = types.SimpleNamespace(checks_ok=all(ok for _, ok in checks))
+    print('\n== chaos: random button presses and random faults ==')
+    for name, ok in checks:
+        print(f'  [{"PASS" if ok else "FAIL"}] {name}')
+    return out
+
+
 SCENARIOS = {
+    'chaos': scenario_chaos,
+    'leg-silent': scenario_leg_silent,
+    'lost-reports': scenario_lost_reports,
+    'noisy-reports': scenario_noisy_reports,
+    'power-cut': scenario_power_cut,
+    'abort-homing': scenario_abort_homing,
+    'stand-after-home': scenario_stand_after_home,
+    'go-early': scenario_go_early,
+    'lost-stand': scenario_lost_stand,
+    'lost-walk': scenario_lost_walk,
+    'stop-lost': scenario_stop_lost,
+    'stop-races': scenario_stop_races,
+    'runaway': scenario_runaway,
+    'dead-encoder': scenario_dead_encoder,
+    'nav-stop': scenario_nav_stop,
     'hold-still': scenario_hold_still,
     'link-corruption': scenario_link_corruption,
     'command-noise': scenario_command_noise,
@@ -2247,13 +2989,37 @@ def main():
     ap.add_argument('--drop-p', type=float, default=3e-4, help='link-corruption: byte-loss probability per byte')
     ap.add_argument('--gc-hz', type=float, default=4.0, help='encoder-gc: GC pauses per second')
     ap.add_argument('--seconds', type=float, default=30.0, help='encoder-gc: walking time')
+    ap.add_argument('--seed', type=int, default=None, help='chaos: repeat this one random run')
+    ap.add_argument('--jobs', type=int, default=max(1, min(6, (os.cpu_count() or 2) - 1)),
+                    help='all: how many scenarios to run at once')
     args = ap.parse_args()
-    names = list(SCENARIOS) if args.scenario == 'all' else [args.scenario]
-    for n in names:
-        t0 = _real_time.monotonic()
-        SCENARIOS[n](args)
-        print(f'  ({_real_time.monotonic() - t0:.1f} s real time)')
+    if args.scenario == 'all':
+        return run_all([a for a in sys.argv[1:] if a != 'all'], args.jobs)
+    t0 = _real_time.monotonic()
+    out = SCENARIOS[args.scenario](args)
+    print(f'  ({_real_time.monotonic() - t0:.1f} s real time)')
+    return 0 if getattr(out, 'checks_ok', True) else 1
+
+
+def run_all(extra, jobs):
+    """Every scenario in its own process, a few at a time. Exit code 1 if any
+    scenario with PASS/FAIL checks failed, or crashed."""
+    import subprocess
+    from concurrent.futures import ThreadPoolExecutor
+
+    def one(name):
+        return name, subprocess.run([sys.executable, os.path.abspath(__file__), name] + extra,
+                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    failed = []
+    with ThreadPoolExecutor(jobs) as pool:
+        for name, p in pool.map(one, SCENARIOS):
+            print(p.stdout)
+            if p.returncode:
+                failed.append(name)
+    print(f'{len(SCENARIOS) - len(failed)} of {len(SCENARIOS)} scenarios ok'
+          + (f'; FAILED: {", ".join(failed)}' if failed else ''))
+    return 1 if failed else 0
 
 
 if __name__ == '__main__':
-    main()
+    sys.exit(main())

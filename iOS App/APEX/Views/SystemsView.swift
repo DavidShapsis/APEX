@@ -138,7 +138,7 @@ struct DiagnosticsCard: View {
 
     private func eventRow(_ e: ApexState.LogEvent) -> some View {
         let kind = (e.kind ?? "?").uppercased()
-        let bad = e.kind == "stall" || e.kind == "aborted"
+        let bad = e.kind == "stall" || e.kind == "aborted" || e.kind == "runaway"
         return HStack(spacing: 8) {
             Text(eventTime(e.time_unix)).foregroundStyle(Color.apexMuted)
             Text(kind).foregroundStyle(bad ? Color.apexBad : Color.apexAmber)

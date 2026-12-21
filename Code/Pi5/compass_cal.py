@@ -33,12 +33,15 @@ Modes
                 (as much as is safe on the stand). Fixes z too. The script
                 refuses to save if the tilting was not wide enough.
 
---axes: how the module's x, y, z map onto the robot's x (forward), y (right),
-  z (down). Default x,y,z. pi5_main assumes the module's printed arrow points
+--axes: how the module's x, y, z map onto the robot's x (forward), y (left),
+  z (up). Default x,y,z. pi5_main assumes the module's printed arrow points
   forward and the board lies flat, component side up. If you mounted it
   differently, give the mapping, for example y,-x,z. Use --live to check:
   heading must increase when you turn the robot clockwise seen from above.
   The mapping must be a pure rotation (no mirror); the script checks this.
+
+A calibration that fails the direction or ripple check is not saved, so a bad
+turn cannot replace a good file. --force saves it anyway.
 
 --auto-mount: for a board standing on its edge (for example along a vertical
   pole). It works the axes out for you from two measurements:
@@ -449,6 +452,10 @@ def _cmd_calibrate(args):
         print(f"DIRECTION CHECK UNCLEAR: net change {turn:.0f} deg. Turn a full, "
               "steady circle.")
         ok = False
+    if not ok and not args.force:
+        print("\nNOT SAVED because of the warnings above. Repeat the turn, or add --force "
+              "to save it anyway.")
+        return 1
     cal.save(args.path)
     print(f"\nSaved {args.path}" + ("" if ok else "  (check the warnings above first)"))
     print("Restart pi5_main to use it, and run --live to check N/E/S/W.")
@@ -483,22 +490,24 @@ def _cmd_auto_mount(args):
     print(f"Ripple around the circle: {rep['ripple_before']*100:.1f}% before, "
           f"{rep['ripple_after']*100:.1f}% after")
     cal.info["auto_mount"] = True
+    if abs(north_head) > 20 or rep["ripple_after"] > 0.06:
+        print("WARNING: that check or the ripple is off.")
+        if not args.force:
+            print("NOT SAVED. Repeat it, or add --force to save it anyway.")
+            return 1
     cal.save(args.path)
     print(f"\nSaved {args.path}")
-    print("CHECK with --live: facing magnetic north reads about 0 (true north reads "
-          "about the declination), facing EAST reads about 90 plus declination, and "
-          "the number must rise as you turn clockwise.")
-    if abs(north_head) > 20 or rep["ripple_after"] > 0.06:
-        print("WARNING: that check or the ripple is off. Repeat before trusting it.")
+    print("CHECK with --live against a phone compass set to MAGNETIC north: north reads "
+          "about 0, EAST about 90, and the number must rise as you turn clockwise.")
     return 0
 
 
 def _cmd_live(args):
     reader = _make_reader()
     cal = load_calibration(args.path)
-    print("Live heading (true north, flat). Ctrl-C to stop.")
-    print("Compare with a phone compass facing N, E, S, W. Heading must INCREASE "
-          "when you turn clockwise.")
+    print("Live heading (MAGNETIC north, robot held flat). Ctrl-C to stop.")
+    print("Compare with a phone compass set to magnetic north, facing N, E, S, W. Heading "
+          "must INCREASE when you turn clockwise. (pi5_main adds the declination.)")
     print("Saved calibration:", "loaded" if cal else "none (raw)")
     try:
         while True:
@@ -509,8 +518,8 @@ def _cmd_live(args):
                 if cal:
                     x, y, _ = cal.apply(*v)
                     sgn = -1.0 if cal.frame == "frd" else 1.0
-                    ch = (math.degrees(math.atan2(sgn * y, x)) + reader.declination_deg + 360) % 360
-                    line += f"   calibrated {ch:6.1f} (with declination {reader.declination_deg:+.0f})"
+                    ch = (math.degrees(math.atan2(sgn * y, x)) + 360) % 360
+                    line += f"   calibrated {ch:6.1f}"
                 print(line + "   ", end="", flush=True)
             time.sleep(0.2)
     except KeyboardInterrupt:
@@ -526,6 +535,7 @@ def main(argv=None):
     ap.add_argument("--mode", choices=["2d", "3d"], default="2d")
     ap.add_argument("--axes", default="x,y,z")
     ap.add_argument("--auto-mount", action="store_true")
+    ap.add_argument("--force", action="store_true", help="save even if a check fails")
     ap.add_argument("--seconds", type=float, default=30.0)
     ap.add_argument("--path", default=DEFAULT_PATH)
     args = ap.parse_args(argv)

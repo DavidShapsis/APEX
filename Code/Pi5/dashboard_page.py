@@ -427,6 +427,9 @@ _PAGE = """
             setTofStream();
         }
         function homeLeg(id) {
+            const btn = event.currentTarget;
+            if (btn && btn.classList.contains('on') && !confirm(
+                'This leg is already homed, and Stop does not lose that. Homing again tells the robot the leg is in the home pose NOW. If it is not, the next Stand moves it wrongly. Is it in the home pose?')) return;
             fetch('/home_leg', {"method": 'POST', "headers": {'Content-Type': 'application/x-www-form-urlencoded'}, "body": 'leg=' + id});
         }
         function doStand() {
@@ -596,7 +599,7 @@ _PAGE = """
                 const t = new Date(e.time_unix * 1000).toLocaleTimeString();
                 const c0 = r.insertCell();
                 c0.innerText = t + ' ' + String(e.kind || '?').toUpperCase();
-                if (e.kind === 'stall' || e.kind === 'aborted') c0.className = 'bad';
+                if (e.kind === 'stall' || e.kind === 'aborted' || e.kind === 'runaway') c0.className = 'bad';
                 r.insertCell().innerText = e.leg || '--';
                 r.insertCell().innerText = e.joint || '--';
             });

@@ -15,14 +15,15 @@ The two-minute version. Full detail is one click away on each line.
   backwards, self-levelling pushes the tilt *further* over instead of correcting
   it. [Bench-check it](#verify-the-imu-roll-pitch-signs-do-this-one-first) before
   the first unsupported walk — do this one first.
-- **[Re-flash all 4 Picos and update the Pi together](#reflash-banner)** — the
-  2026-11-29 fixes changed both sides of the link (heartbeat, position reports,
-  homed gate), so old firmware with new Pi code, or the reverse, will not work.
-- **[Set `LEG_ID` on each Pico](#set-leg-id-on-each-pico)** — all four boards
-  currently ship as `0`.
+- **[Re-flash all 4 Picos and update the Pi together](#resolved-2026-12-21-review-fixes)** — the
+  2026-12-21 fixes changed the link again (protocol 3, firmware `20261224`), so old
+  firmware with new Pi code, or the reverse, will not move.
+- **[Flash the UF2 that matches each leg](#set-leg-id-on-each-pico)** — it sets
+  `LEG_ID`; the wrong file puts a leg on the wrong corner.
 - **[Bench-check the stall detector](#resolved-2026-11-29-safety-fixes)** — hold a
   knee during a walk on the stand: `STALL` then `ABORTED`. Its count-down is an
-  eighth of the fill rate; if it ever trips in normal walking, go back to a quarter.
+  eighth of the fill rate; if it ever trips in normal walking, go back to a quarter,
+  or raise `STALL_FOLLOW_DEG` / `STALL_FOLLOW_S` (see the 2026-12-21 fixes).
 - **[Try 24 steps after walking on the real floor](#resolved-2026-11-29-safety-fixes)**
   — the gait ships at 26 (5.3 cm/s) because 24 (5.8 cm/s) only passes the foot
   friction check walking straight, and that check assumes 0.5 g of grip.
@@ -34,7 +35,7 @@ The two-minute version. Full detail is one click away on each line.
 - **[Obstacle avoidance has never run on real hardware](#obstacle-avoidance-built-and-simulated-never-run-on-hardware)** — simulated and unit-tested only; tune thresholds on the bench first.
 - **[Compass hard/soft-iron calibration is built, never run on the real compass](#compass-declination-tilt-now-handled-hard-soft-iron-calibration-still-not)** — `compass_cal.py` (new, 2026-12-20) fits and saves the correction and can work out the axes of a board standing on its edge. Tested on simulated data only. The heading sign and the mounting-axis assumption are unverified, see that section.
 - **[Current-sensing hardware assumptions are unconfirmed](#current-sensing-banner)** — the joint-to-ADC-channel map (now taken from the PCB netlist, but check the harness matches), MCP3208 VREF = 3.3 V, and whether the driver boards carry their own 10 kΩ on `IS`.
-- **[Idea, not built: one generic preloaded UF2 for all 4 Picos](#planned-ship-one-generic-uf2-with-the-pico-files-preloaded)** — flash MicroPython and the default `.py` files in a single step; still editable in Thonny afterward.
+- **[Built: one UF2 per leg](#planned-ship-one-generic-uf2-with-the-pico-files-preloaded)** — flashes MicroPython and the `.py` files in a single step; still editable in Thonny afterward.
 - **[Swing clearance is 4.76 cm, not the nominal 5.0](#swing-clearance-is-4-76-cm-not-the-nominal-5-0)** — small margin, worth knowing before assuming ground clearance.
 - **[Encoder zero must match `HOME_POSE`](#encoder-zero-must-match-home-pose-this-is-what-homing-top-of-doc-is-for)** — that's what the manual homing step (below) is for.
 - **[Protocol gaps accepted for now](#protocol-gaps-accepted-for-now)** — known wire-protocol rough edges that aren't worth fixing yet.
@@ -42,6 +43,7 @@ The two-minute version. Full detail is one click away on each line.
 <details>
 <summary><strong>Full section index</strong> (every heading in this document)</summary>
 
+- [RESOLVED — 2026-12-21 review fixes](#resolved-2026-12-21-review-fixes)
 - [RESOLVED — 2026-11-29 safety fixes](#resolved-2026-11-29-safety-fixes)
 - [TODO — FEA load case: knee motor stall torque](#todo-fea-knee-stall)
 - [RESOLVED — receiving a gait frame froze the gait (the robot would not walk)](#resolved-receiving-a-gait-frame-froze-the-gait-the-robot-would-not-walk)
@@ -59,7 +61,7 @@ The two-minute version. Full detail is one click away on each line.
   - [Validated against real ground-robot imagery](#validated-against-real-ground-robot-imagery)
   - [First hardware session should be, in order](#first-hardware-session-should-be-in-order)
 - [Ground contact — current sensing replaced the FSR](#ground-contact-current-sensing-replaced-the-fsr)
-- [PLANNED — ship one generic UF2 with the Pico files preloaded](#planned-ship-one-generic-uf2-with-the-pico-files-preloaded)
+- [BUILT — one UF2 per leg with the Pico files preloaded](#planned-ship-one-generic-uf2-with-the-pico-files-preloaded)
 - [Homing — a manual step you have to do, before every power-on](#homing-a-manual-step-you-have-to-do-before-every-power-on)
   - [RESOLVED — Home button, one leg at a time](#resolved-home-button-one-leg-at-a-time)
   - [RESOLVED — boot no longer moves the legs](#resolved-boot-no-longer-moves-the-legs)
@@ -144,7 +146,7 @@ The two-minute version. Full detail is one click away on each line.
 >   superseded: the FSR is gone, current sensing replaced it)
 > - PID state survived a Stop, saturating the integrator on resume
 >
-> Also **set `LEG_ID`** (all four boards currently ship as `0`), and copy the new
+> Also set `LEG_ID` (since 2026-12 each leg's own UF2 does this), and copy the new
 > `mcp3208.py`, `current_sense.py` and `contact_detect.py` onto every board along
 > with `pico_main.py`. Each is written up in its own section below.
 
@@ -196,6 +198,58 @@ python quadruped_sim.py               # 3D animation, needs matplotlib
 `matplotlib` is not currently installed (`pip install matplotlib`), which also means
 `gait_testing2.py` and `gait_testing3.py` cannot run as-is. `--report` works without
 it.
+
+---
+
+<a id="resolved-2026-12-21-review-fixes"></a>
+## RESOLVED — 2026-12-21 review fixes
+
+**Simulation only. Nothing here has run on the robot, and the firmware has not been
+through a MicroPython compiler.** Firmware is now `20261224` and link protocol 3:
+flash all four Picos and update the Pi together.
+
+Each fault was reproduced with the real firmware and controller first. The scenarios
+named below are now part of `system_sim.py all`, which exits with code 1 if one fails.
+"Unit test" means `test_pi_quadruped.py`. `test_main_loop.py` (new) runs the real
+`pi5_main.main()` against four fake legs, because `system_sim.py` has its own copy of the loop.
+
+| Problem | Fix | Test |
+|---|---|---|
+| A leg that aborted while the others were still homing made the robot move on its own | Recovery only moves legs when the robot was standing or walking; otherwise the fault is logged and nothing moves | `abort-homing` |
+| Stand within 200 ms of Home ramped from the position reported before homing (179° off) | Homing drops the old report; Stand waits for a new one | `stand-after-home` |
+| Go was accepted before the legs had reached the stand pose | Go is refused until every leg has acknowledged Stand and is measured within 10° of it (`ARRIVE_TOL_DEG`) | `go-early` |
+| A lost Stand or walk frame left one leg out of step, and nothing noticed | Every frame is acknowledged (`ACK`) and resent if not; a late leg joins in step using the frame's age. If a leg never answers, the walk is called off | `lost-stand`, `lost-walk` |
+| A garbled Stop was ignored, so that leg stayed powered | Stop is repeated until each leg answers `RELAXED`; a warning after 1 s, give up after 15 s | `stop-lost`, `stop-races` |
+| A swapped encoder or motor wire spun the joint without limit (1266° in simulation) | The Pico cuts the leg when a joint goes 20° the wrong way against full drive (`RUNAWAY`, cut at 26°). Only Home clears it | `runaway` |
+| A dead encoder took as long to detect as a jam | No encoder count for 0.5 s at full power is a stall | `dead-encoder` |
+| NAV Stop, or NAV MODE off, mid-route left the robot walking in manual | It settles to the stand pose and needs Go again | `nav-stop` |
+| A knee jammed near the middle of its stride was at full power too little to be noticed (1 of 8 positions) | The Pico also compares movement: the target covering 12° while the shaft stays within 5°, for 0.6 s, is a stall (`STALL_FOLLOW_*`). All positions are caught, the slowest in 4.6 s; in simulated walking and turning the target range peaks at 10.8° and the 0.6 s never starts | `stall` |
+| An error in the serial worker during a recovery would have left later aborts unanswered | The worker's restart clears the recovery state; press Stand | unit test |
+| While Stop was repeated to a leg that never answered, the other three got no heartbeat and thought the Pi was gone after 1 s | A repeat no longer postpones the heartbeat | `stop-lost` |
+| A leg that kept jamming was recovered forever | After 2 recoveries in 20 s it stays off until Stop | unit test |
+| A full steering change reached the legs in one tick (11.3° of joint) | Steering and stride change in bounded steps (`SLEW_DIRECTION_DEG`, `SLEW_STRIDE`): at most 3.1° each, about 5 sends for a full turn | unit test |
+| An exception in the Pi loop also stopped it reading and answering the legs | Leg messages are handled even while the loop is failing; after 1 s of failures the walk stops | `test_main_loop.py` |
+| A silent BNO085 left the last tilt in use | Reports are requested again after 0.3 s of silence, and address 0x4B is tried too (the address part is untested) | `test_sensors.py` |
+| The IMU sign fix was documented in `attitude_height_offsets()`, which would leave the terrain map and compass wrong | One place: `ROLL_SIGN` / `PITCH_SIGN` in `imu.py` | `test_sensors.py` |
+| A leg controller that lost power, or whose reply wire broke, went unnoticed: the other three walked on | No good line from a leg for 1 s stops the walk (`check_legs`, `LEG_SILENT_S`) | `leg-silent` |
+| `ABORTED` and `PILOST` are sent once; one garbled line left three legs walking for good | `POS` now carries what the leg is doing, and the Pi acts when it disagrees for 0.5 s | `lost-reports` |
+| Lines from the Picos had no error check, so a garbled number was believed | Every line ends in `*HH` (XOR); a damaged one is dropped | `noisy-reports` |
+| An exception in a button handler, or in the serial worker, ended the thread that Stop needs | Handlers are guarded; both threads restart | unit test |
+| The robot walked on after falling over | More than 35° of lean for 1 s stops the walk, and Go is refused (`TILT_STOP_DEG`). Motor power stays on | `test_main_loop.py` |
+| With motor power cut during a Stand ramp the target ran 45° ahead of the leg, which lunged when power came back | A ramp waits for a leg more than 20° behind (`RAMP_LAG_DEG`) | `power-cut` |
+| An un-homed leg resisted being placed by hand at full motor power | 25% power until it is homed (`UNHOMED_POWER`) | none |
+| Navigation used a GPS fix however imprecise | HDOP above 5 holds position (`GPS_MAX_HDOP`) | none |
+| Pressing Home on a leg that is already homed silently moved its zero | The web dashboard and the iOS and Windows apps ask first (the app versions have not been run) | none |
+| A compass calibration that failed its own check was still saved | Not saved unless `--force` | `test_sensors.py` |
+
+`system_sim.py chaos` presses random buttons and injects random faults (jams, dead wires,
+noise, resets, power cuts, a stalled Pi) and checks rules that must always hold: no leg
+walks after the Pi stopped it, no walk goes on without a leg, no leg stays powered after
+Stop, no lunge, and the robot can always be brought back to walking. `--seed N` repeats a run.
+
+**Still open, all needing the robot or a decision:** the IMU signs, the compass
+mounting, the `reverse` flags, `kp`, `TOUCHDOWN_AMPS`, whether a tip-over should cut power, and a login for
+the dashboard.
 
 ---
 
@@ -484,6 +538,9 @@ swing instead. That is a phase jump, not a geometry change, and it is large:
 | straight → 45° arc | 20.5° / 12.8 cm | **7.6° / 4.6 cm** |
 | walk → march in place | 14.5° / 5.0 cm | **8.9° / 5.0 cm** |
 | IMU tilt nudge only | 21.5° / 13.1 cm | **0.0° / 0.00 cm** |
+
+These were measured on the gait of that time. On the 26-step gait the hard turn was an
+11.3° step; since 2026-12-21 steering is sent in bounded steps, at most 3.1° each.
 
 At `kp = 0.8` (saturating above 1.25°) all of the left column is a full-duty slam
 — the same failure class as the STAND lurch below, but happening several times a
@@ -881,9 +938,13 @@ Without them the readings would be noisier, smoothed only by `SMOOTHING` in
 ---
 
 <a id="planned-ship-one-generic-uf2-with-the-pico-files-preloaded"></a>
-## PLANNED — ship one generic UF2 with the Pico files preloaded
+## BUILT — one UF2 per leg with the Pico files preloaded
 
-Idea, not built. Right now, setting up a Pico is two steps: flash a stock
+**Built (2026-12):** `Code/Pico/firmware/make_uf2.py`, one UF2 per leg with `LEG_ID`
+already set, MicroPython pinned to v1.29.0. See `Code/Pico/README_UF2.md`. The original
+reasoning is kept below.
+
+At the time, setting up a Pico is two steps: flash a stock
 MicroPython `.uf2` (drag-and-drop in BOOTSEL mode), then copy `pico_main.py`
 (as `main.py`), `motor_control.py`, `mcp3208.py`, `current_sense.py` and
 `contact_detect.py` onto it separately (Thonny, `mpremote`, or similar). The second
@@ -1080,8 +1141,8 @@ about the mechanism.
 
 <a id="set-leg-id-on-each-pico"></a>
 ### Set LEG_ID on each Pico
-`pico_main.py` has a `LEG_ID` constant at the top. Each of the four boards needs a
-**different** value matching the corner it is bolted to:
+Each leg's UF2 sets `LEG_ID` in that board's `leg_config.py`, and the firmware will not
+start without a valid one. Each of the four boards needs a **different** value matching the corner it is bolted to:
 
 | `LEG_ID` | Corner |
 |----------|--------|
@@ -1129,8 +1190,9 @@ before any powered turning.
 On a stand, legs off the ground, open the dashboard's **Diagnostics** panel, which
 shows the live IMU roll and pitch whether or not the robot is walking: tipping the
 chassis **right side down** must read a **positive roll**, and **nose up** must read
-a **positive pitch**. If either is backwards, flip that term's sign in
-`ik_and_gait.attitude_height_offsets()` (one place, not also in `imu.py`).
+a **positive pitch**. If either is backwards, set `ROLL_SIGN` or `PITCH_SIGN` to `-1.0`
+in `imu.py` and nowhere else: levelling, the terrain map and the compass all use it.
+`bench_imu_signs.py` runs this check and names the line to change.
 
 While it is on the stand, check the compass too, on the GPS readout: turning the
 robot **clockwise** (seen from above) must make the heading **rise**, and tilting it
@@ -1241,8 +1303,8 @@ minutes on a stand.
 > its X axis pointing forward: `imu._quat_to_pitch_roll()` then reads nose-up as a
 > *negative* pitch (checked by feeding it a known rotation), while the levelling
 > expects positive. Roll comes out right for that mounting. Confirm on the stand
-> before changing anything; the fix is a sign in `attitude_height_offsets` or in
-> `imu.py`, not both. Since 2026-11-29 the integrating levelling also switches itself
+> before changing anything; the fix is `PITCH_SIGN` / `ROLL_SIGN` in `imu.py`, nowhere
+> else. Since 2026-11-29 the integrating levelling also switches itself
 > off if the correction sits at its limit with more than 4° of tilt the same way for
 > 3 s — but that takes several seconds of growing lean, so it is a backstop, not a
 > substitute for the check.
@@ -1292,10 +1354,9 @@ own weight while walking:**
    and pitch, shown whether or not the robot is walking).
 2. Tip the chassis **right side down**. Roll must read **positive**.
 3. Tip it **nose up**. Pitch must read **positive**.
-4. If either is backwards, flip that term's sign inside
-   `ik_and_gait.attitude_height_offsets()` — the docstring says to fix it there
-   and not anywhere downstream, so that `pi5_main` and `quadruped_sim` keep
-   agreeing. Re-run `quadruped_sim.py --report` afterwards.
+4. If either is backwards, set `ROLL_SIGN` or `PITCH_SIGN` to `-1.0` in `imu.py`.
+   Do not change `attitude_height_offsets()`: that would fix the levelling and leave
+   the terrain map and the compass wrong.
 
 The same "we assume it, we have never measured it" gap applies to the compass axis
 signs (see *Compass* below) and to the per-joint `reverse` flags during a turn (see
@@ -1701,7 +1762,8 @@ Power FAIL) and scales voltage (1.25 mV/LSB) and shunt current (2.5 µV/LSB over
 INA219 scaling read the wrong voltage on this chip.
 
 `LOW_VOLT_THRESHOLD = 4.75` V is therefore correct: it trips on regulator sag.
-It is not a battery alarm, and nothing monitors the 3S motor pack. Still worth a
+It is not a battery alarm. The 3S motor pack is watched separately through the Picos'
+`VBAT` readings (`PACK_LOW_MV` warns, `PACK_CUTOFF_MV` stops the walk). Still worth a
 bench check of `SHUNT_OHMS` (shunt mV against a known load) before trusting the
 current figure.
 
@@ -2396,7 +2458,7 @@ From the second review pass (2026-08-29), all re-verified by running:
 
 | File | What it does |
 |---|---|
-| `Pi5/bench_imu_signs.py` | Tilt the board by hand; it prints `OK`, `FLIP THIS SIGN` (with the exact `attitude_height_offsets` line to change), `SWAPPED`, `SMALL` or `MIXED` for roll and pitch. `--fake` rehearses it with no hardware. |
+| `Pi5/bench_imu_signs.py` | Tilt the board by hand; it prints `OK`, `FLIP THIS SIGN` (with the `imu.py` line to change), `SWAPPED`, `SMALL` or `MIXED` for roll and pitch. `--fake` rehearses it with no hardware. |
 | `Pi5/bench_turn_check.py` | Offline sheet of the expected foot motion for jogging each joint +10 degrees from the stand pose, plus the planted-foot slide for a clockwise spin. Use it to check the `reverse` flags by watching the real foot, because the flags change both motor polarity and encoder sign, so the jog test in `single_leg_test.py` passes either way. |
 | `Pico/touchdown_amps_from_log.py` | PC side. Feed it two logs of `I swing=N roll= pitch= knee=` lines (foot free in the air, then pressed on the floor); it proposes a paste-ready `TOUCHDOWN_AMPS = {...}` line. It refuses a threshold above 0.7 x 9.2 A or a weak separation. |
 | `Pi5/test_compass_cal.py` | 23 tests of the compass calibration on synthetic data (fits, files, mount detection over all 16 edge mountings, refusals). |
@@ -2412,6 +2474,16 @@ simulator could not set `LEG_ID` without it.
 
 <a id="protocol-gaps-accepted-for-now"></a>
 ## Protocol gaps (accepted for now)
+
+**Protocol 3 (2026-12-21, firmware 20261224, not yet run on hardware).** The frame is
+`AA AA | seq | count | age_ms (2 bytes, big-endian, 0xFFFF = unknown) | steps | end marker | crc16`.
+`age_ms` says how far into the walking cycle the other legs are, so a leg that gets a
+frame late starts at the right step. New replies: `ACK,<leg>,<seq>` for every accepted
+frame, `RELAXED,<leg>` for every Stop, `JUMP,<leg>,<joint>,<deg>` when a new trajectory
+starts more than 35° from the leg, and `RUNAWAY,<leg>,<joint>`. Every line from a Pico ends
+in `*HH`, the XOR of the bytes before it (`link_frame.check_line`). A resend keeps its
+sequence number, so a duplicate is acknowledged but not replayed. The protocol 2 notes
+below still describe the CRC and the commands; their "no ACK" and version numbers are history.
 
 **Protocol 2 (2026-12-20, not yet run on hardware).** A gait frame is now
 `AA AA | seq | count | steps (16 B each) | end marker (FF*16 cycle, FE*16 one-shot) | crc16`,
@@ -2432,7 +2504,7 @@ encoders) or a STOP. `link_frame.HOME_CMD / RELAX_CMD / HEARTBEAT_CMD` hold the 
 The fw version is therefore 20261221 (Pi, `single_leg_test.py` and all 4 Picos).
 `system_sim.py command-noise` sends damaged Stop and Home bytes to an idle link: nothing
 changes, and a real Stop still works. A corrupted Stop or Home is simply ignored, so the
-dashboard button may need pressing again. There is still no ACK.
+dashboard button may need pressing again. There was no ACK yet (added in protocol 3).
 
 Evidence (simulation only): `system_sim.py link-corruption` (byte flips 1e-3, drops
 3e-4 per byte, 16 s of walking) gives PASS with 0 corrupted gaits reaching a motor loop

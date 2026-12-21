@@ -169,7 +169,7 @@ The leg controllers are Raspberry Pi Pico 2 boards (RP2350). Each one is flashed
 
 ### ⚠ Before powering the motors
  
-- **Re-flash all four Picos and update the Pi in the same session.** The Pi sends a heartbeat the firmware now requires, Stand ramps from the position each Pico reports, and the Pico refuses motion until homed, so old firmware with new Pi code (or the reverse) will not work. See the banners in `ENGINEERING_NOTES.md`.
+- **Re-flash all four Picos and update the Pi in the same session.** Both sides changed (link protocol 3, firmware `20261224`: every frame and Stop is acknowledged), so old firmware with new Pi code (or the reverse) will not work. See *2026-12-21 review fixes* in `ENGINEERING_NOTES.md`.
 - **The watchdog resets a running board about 2 s after you stop it in Thonny**, so Thonny shows "connection lost". This is expected. To open a board, click Thonny's red Stop/restart button (it works even after "connection lost" has appeared); see "Getting into the REPL" in `Code/Pico/README_UF2.md`. For bench sessions set `ENABLE_WATCHDOG = False` in that board's `leg_config.py`, and back to `True` before the robot carries its weight.
 - **Copy every file in `Code/Pico/`** to each board, including `mcp3208.py`, `current_sense.py` and `contact_detect.py`.
 - **The touchdown abort ships disabled** (`TOUCHDOWN_AMPS` all `None` in `pico_main.py`); uncalibrated placeholders tripped on the first swing. To turn it on, log each joint's current on the stand with the foot swinging in the air and then pressed down, and set each threshold between the two. Do this after flashing the current-channel fix. See `ENGINEERING_NOTES.md` → *Ground contact — current sensing replaced the FSR*.
@@ -199,7 +199,7 @@ The [`Windows App/`](Windows%20App/) folder holds **APEX Mission Control** for W
 | IK / FK engine | Complete |
 | Gait generation | Complete |
 | Pico PID motor control | Complete |
-| Pi-Pico serial protocol | Complete (frames stage on the Pico, re-sends rate-limited to 10 Hz, heartbeat with a 1 s timeout on each Pico) |
+| Pi-Pico serial protocol | Complete (frames stage on the Pico, re-sends rate-limited to 10 Hz, heartbeat with a 1 s timeout on each Pico, every frame and Stop acknowledged and resent if lost) |
 | IMU stabilization | Complete (**verify the roll/pitch signs on a stand first**) |
 | GPS navigation | Complete |
 | Camera streaming | Complete |

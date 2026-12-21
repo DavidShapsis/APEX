@@ -1,7 +1,7 @@
 """
 bench_imu_signs.py -- check the IMU roll and pitch signs on the stand.
 
-attitude_height_offsets() levels the body on the assumption that
+The levelling, the ToF terrain map and the compass all assume that
 
     tipping the chassis RIGHT SIDE DOWN reads a POSITIVE roll, and
     NOSE UP reads a POSITIVE pitch.
@@ -56,15 +56,10 @@ def judge(base, tilted, axis):
                 f"Tip about one axis only, or the board is rotated about the vertical axis.")
     if main > 0:
         return ("OK", f"{axis} read {main:+.1f} deg: OK, positive as the levelling expects.")
-    if axis == "roll":
-        how = ("In ik_and_gait.attitude_height_offsets() change `hx * math.tan(r)` to "
-               "`-hx * math.tan(r)`.")
-    else:
-        how = ("In ik_and_gait.attitude_height_offsets() change `- hy * math.tan(p)` to "
-               "`+ hy * math.tan(p)`.")
     return ("FLIP",
-            f"{axis} read {main:+.1f} deg: FLIP THIS SIGN. {how} Change it in that one place only "
-            "(not also in imu.py), then run quadruped_sim.py --report.")
+            f"{axis} read {main:+.1f} deg: FLIP THIS SIGN. In imu.py change the sign of "
+            f"{axis.upper()}_SIGN (1.0 to -1.0, or back). Change it there only: the levelling, "
+            "the terrain map and the compass all use it.")
 
 
 class FakeIMU:

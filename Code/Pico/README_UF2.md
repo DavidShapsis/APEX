@@ -43,4 +43,4 @@ KNEE_REVERSE = True
 `main.py` (starts the controller), `leg_config.py`, `pico_main.py` and the other firmware modules, and the bench tests. Run a test from the Thonny shell with `import motor_encoder_test`.
 
 ## Changing the firmware
-Edit `Code/Pico/*.py` in the repo, push a tag such as `pico-v1.1`, and the GitHub Action publishes new UF2s. To build locally on Linux or WSL: `pip install littlefs-python`, then `bash Code/Pico/firmware/build.sh` (all four legs) or `bash Code/Pico/firmware/build.sh 2` (one leg). Bump `FW_VERSION` in `pico_main.py` and `EXPECTED_PICO_FW` in `pi5_main.py` together.
+Edit `Code/Pico/*.py` in the repo, push a tag such as `pico-v1.1`, and the GitHub Action publishes new UF2s. To build locally on Linux or WSL: `pip install littlefs-python`, then `bash Code/Pico/firmware/build.sh` (all four legs) or `bash Code/Pico/firmware/build.sh 2` (one leg). On any OS you can skip compiling MicroPython: run `python Code/Pico/firmware/make_uf2.py STOCK.uf2 Code/Pico 2 OUT.uf2` with the official Pico 2 `v1.29.0` UF2 as `STOCK.uf2`. Bump `FW_VERSION` in `pico_main.py` and `EXPECTED_PICO_FW` in `pi5_main.py` together.

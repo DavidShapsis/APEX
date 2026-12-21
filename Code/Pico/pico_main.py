@@ -92,7 +92,15 @@ PI_TIMEOUT_MS = _cfg("PI_TIMEOUT_MS", 1000)
 # 20261220: link protocol 2 (frame header, CRC-16 and sequence number, see
 # Pi5/link_frame.py). It is NOT compatible with Pi code that sends protocol 1.
 # 20261221: Home, Stop and the heartbeat are 4 bytes (marker + CRC-16 of it).
-FW_VERSION = 20261221
+# 20261222: link protocol 3. The frame header carries the age of the walking
+# cycle, every accepted frame is answered with ACK and every Stop with RELAXED
+# (the Pi repeats both until it hears the answer), a trajectory that starts far
+# from where the leg is gets refused (JUMP), and a joint running away from its
+# target cuts the leg (RUNAWAY).
+# 20261223: every line to the Pi ends in a checksum (*HH), POS lines also carry
+# what the leg is doing, and an un-homed leg holds with reduced power.
+# 20261224: a joint jammed near the middle of its stride is now noticed too.
+FW_VERSION = 20261224
 # ==============================================================================
 
 # Belt reduction between each gearbox shaft and its joint: joint pulley teeth /
@@ -118,7 +126,11 @@ KNEE_GEAR_RATIO = _cfg("KNEE_GEAR_RATIO", 188.6)
 
 print("Imports successful")
 
-# Set True (in leg_config.py) for a joint whose motor or encoder runs the wrong way.
+# Set True (in leg_config.py) for a joint that moves the wrong way but holds its
+# position properly. It flips the motor AND the encoder together, so it cannot
+# fix a motor and encoder that disagree with EACH OTHER (the joint runs away from
+# its target, reported as RUNAWAY): for that, swap that encoder's A and B wires,
+# or the two motor wires.
 ROLL_REVERSE = _cfg("ROLL_REVERSE", False)
 PITCH_REVERSE = _cfg("PITCH_REVERSE", False)
 KNEE_REVERSE = _cfg("KNEE_REVERSE", False)
@@ -134,6 +146,11 @@ knee_j  = JointController(rpwm_pin=15, lpwm_pin=14, en_pin=22, enc_a_pin=12, enc
                           gear_ratio=KNEE_GEAR_RATIO, ppr=28, reverse=KNEE_REVERSE, initial_angle=0,
                           external_reduction=KNEE_BELT_RATIO)
 JOINTS = (roll_j, pitch_j, knee_j)
+# Until it is homed a leg only holds the place it powered up in, while somebody is
+# moving it into the home pose by hand. Full power there is dangerous to fingers.
+UNHOMED_POWER = _cfg("UNHOMED_POWER", 0.25)
+for j in JOINTS:
+    j.max_power = UNHOMED_POWER
 print("Joint Controllers setup successful")
 if not (roll_j.hard_irq and pitch_j.hard_irq and knee_j.hard_irq):
     print("WARNING: this MicroPython build has no hard pin IRQs; encoder counts "
@@ -235,7 +252,10 @@ CURRENT_REPORT_MS = 200
 last_current_report = time.ticks_ms()
 # Position report to the Pi, on the same cadence:
 #   POS,<leg>,<roll>,<pitch>,<knee>,<encoder errors>,<homed 0/1>,<fw version>,
-#       <roll err>,<pitch err>,<knee err>
+#       <roll err>,<pitch err>,<knee err>,<state>
+# <state> is what the leg is doing: 1 = it aborted and is switched off, 2 = powered
+# (0 after a Stop), 4 = playing a walking cycle, added together. ABORTED and PILOST
+# are sent once and can be lost; this lets the Pi notice anyway.
 # Angles are the measured joint angles in degrees. This is what lets the Pi
 # ramp a leg from where it actually IS (after a Stop, a stall, a second Stand)
 # instead of from where it assumes it is. <homed> is 0 until a HOME command has
@@ -277,7 +297,19 @@ VBAT_SAMPLES = 8
 vbat_volts = None           # smoothed. None until the first valid reading.
 print("Current sense setup successful")
 
-uart = UART(0, baudrate=115200, tx=Pin(0), rx=Pin(1), rxbuf=1024)
+uart = UART(0, baudrate=115200, tx=Pin(0), rx=Pin(1), rxbuf=1024, txbuf=1024)
+
+
+def say(text):
+    """Send one line to the Pi as TEXT*HH, HH being the XOR of every byte of TEXT
+    (as in NMEA). The Pi drops a line that fails it (link_frame.check_line)."""
+    text = text.strip()
+    check = 0
+    for b in text.encode():
+        check ^= b
+    uart.write("%s*%02X\n" % (text, check))
+
+
 print("UART setup successful")
 print("--------------------")
 
@@ -291,11 +323,15 @@ ONESHOT_END_MARKER = b'\xFE' * 16   # recovery: hold on the final step
 PAYLOAD_SIZE = 16
 ANGLE_LIMIT = 360.0
 
-# Link protocol 2 (the Pi's copy is Pi5/link_frame.py, keep them identical):
+# Link protocol 3 (the Pi's copy is Pi5/link_frame.py, keep them identical):
 #
-#     AA AA | seq | count | step x count | end marker | crc16 big endian
+#     AA AA | seq | count | age (2 bytes) | step x count | end marker | crc16
 #
-# crc16 is CRC-16/CCITT-FALSE over seq, count, every step and the end marker.
+# age and crc16 are big endian. age is how many ms into the walking cycle the
+# robot is when the frame has arrived, or AGE_UNKNOWN. A leg that got its first
+# walking frame late uses it to join in step with the other three.
+#
+# crc16 is CRC-16/CCITT-FALSE over seq, count, age, every step and the end marker.
 # A frame whose length or CRC is wrong is dropped whole and counted; the leg
 # keeps playing what it already had. Before this a bit error inside a step
 # could become a wrong but plausible angle that went straight to the motors.
@@ -342,6 +378,20 @@ MAX_GAIT_STEPS = 48
 # and the parser goes back to scanning for markers. The slowest legitimate
 # sender is the recovery path at one payload per 10 ms.
 RX_FRAME_TIMEOUT_MS = 250
+AGE_UNKNOWN = 0xFFFF
+HEADER_SIZE = 4
+# A new trajectory (ramp, recovery, first walking frame) has to begin near where
+# the leg is. One that starts further away than this at any joint is refused and
+# reported as JUMP,<leg>,<joint>,<deg>; the leg keeps what it was doing. The Pi
+# always ramps from the measured pose, so this only trips when the two disagree
+# about where the leg is. The largest legitimate jump is a walking leg being
+# sent straight to the stand pose, 16 deg plus tracking lag.
+MAX_START_JUMP_DEG = _cfg("MAX_START_JUMP_DEG", 35.0)
+# A ramp waits while a joint is further than this from its target. With the motor
+# power off (e-stop) the target used to run on without the leg, up to 45 deg ahead
+# before the stall check cut in, and the leg lunged there if power came back.
+# A normal ramp lags less than 9 deg.
+RAMP_LAG_DEG = 20.0
 
 # Must match ik_and_gait.HOME_POSE on the Pi. Zeroing here only redefines what
 # "current position" means -- it does not move the leg -- so this has to be the
@@ -360,9 +410,9 @@ HOME_POSE = (90.0, 0.0, 180.0)
 #
 # So sync on a timer instead. Between syncs each board free-runs on its own
 # crystal; at a worst-case 100 ppm spread that is 0.5 ms of drift over 5 s,
-# against the 40 ms tick and the one-tick guard band between each leg's swing
-# window. Cost is at most one truncated tick per 5 s, i.e. under 1% of walking
-# speed.
+# against the 90 ms tick and the one-tick guard band between each leg's swing
+# window. The sync steers the step clock toward the cycle age in the frame, by at
+# most half a tick, so it no longer cuts a tick short.
 RESYNC_INTERVAL_MS = 5000
 
 # --- State Management ---
@@ -381,12 +431,18 @@ is_receiving = False
 rx_stage = 0
 rx_seq = 0
 rx_count = 0
+rx_age = AGE_UNKNOWN
 rx_crc = 0
 rx_end = b''
 # Link health, reported as LINK,<id>,<ok>,<bad>,<gaps>,<last reason> whenever
 # bad or gaps changes (at most once a second). `gaps` counts frames that never
 # arrived at all, i.e. the sequence number skipped.
 last_seq = -1
+# Sequence number and CRC of the last frame that was acted on. The Pi resends a
+# frame with the same number if it missed the ACK; that copy is acknowledged
+# again but not played again. -1 = nothing to compare with.
+done_seq = -1
+done_crc = 0
 ok_frames = 0
 bad_frames = 0
 seq_gaps = 0
@@ -396,11 +452,6 @@ last_link_report = time.ticks_ms()
 has_aborted = False
 cycle_buffer = True
 current_step_index = 0
-# Length of the cyclic buffer that was playing when the current frame started
-# arriving, or 0 if a one-shot was playing. Used to decide whether an incoming
-# frame is a re-send of the same walking cycle (keep the phase) or something
-# new (start at 0) -- see the end-marker handling.
-prev_cycle_len = 0
 # Web UI "Stop": no active holding torque, but the encoder ISR keeps counting
 # regardless of this flag, so position (and homing) survives being unpowered.
 # Resumes automatically the moment a real command arrives -- see HOME_MARKER
@@ -509,9 +560,6 @@ try:
                         prev_byte = b''
                         continue
                 if candidate == START_MARKER:
-                    # Remember what was playing so the end-marker handler can tell a
-                    # re-send of the walking cycle from a genuinely new trajectory.
-                    prev_cycle_len = len(gait_buffer) if cycle_buffer else 0
                     rx_buffer = []
                     is_receiving = True
                     rx_stage = 0
@@ -544,16 +592,23 @@ try:
                     touchdown.reset()
                     powered = True   # a Home command means "now hold here"
                     homed = True
+                    for j in JOINTS:
+                        j.max_power = 1.0
+                    done_seq = -1
                     last_pi_ms = time.ticks_ms()
                     pi_lost = False
-                    uart.write("HOMED,%d\n" % LEG_ID)
+                    say("HOMED,%d\n" % LEG_ID)
                     prev_byte = b''
                 elif candidate == RELAX_MARKER:
-                    # Stop: cut active holding torque. Deliberately does not touch
-                    # gait_buffer, current_targets or the encoder -- only step 4
-                    # below reads `powered`, so position tracking is untouched and
-                    # nothing needs re-homing once power resumes.
+                    # Stop: cut active holding torque and forget the gait, so
+                    # only a new ramp can move this leg again. Does not touch the
+                    # encoder, so position tracking carries on and nothing needs
+                    # re-homing once power resumes. The Pi repeats Stop until it
+                    # hears RELAXED.
                     powered = False
+                    gait_buffer = []
+                    done_seq = -1
+                    say("RELAXED,%d\n" % LEG_ID)
                     last_pi_ms = time.ticks_ms()
                     pi_lost = False
                     prev_byte = b''
@@ -564,14 +619,14 @@ try:
                 else:
                     prev_byte = byte
             else:
-                # Frame body (link protocol 2). Anything wrong -- a bad count, a
+                # Frame body (link protocol 3). Anything wrong -- a bad count, a
                 # step that is not a plausible angle, an end marker in the wrong
                 # place, a CRC mismatch, or the frame stopping part-way -- drops
                 # the staged copy and goes back to scanning for a start marker.
                 # The leg keeps playing whatever it already had.
                 bad_reason = None
                 frame_done = False
-                need = PAYLOAD_SIZE if rx_stage == 1 else 2
+                need = PAYLOAD_SIZE if rx_stage == 1 else (HEADER_SIZE if rx_stage == 0 else 2)
                 if uart.any() < need:
                     if time.ticks_diff(time.ticks_ms(), last_rx_ms) > RX_FRAME_TIMEOUT_MS:
                         bad_reason = "timeout"
@@ -583,6 +638,7 @@ try:
                     if rx_stage == 0:
                         rx_seq = chunk[0]
                         rx_count = chunk[1]
+                        rx_age = (chunk[2] << 8) | chunk[3]
                         rx_crc = crc16(chunk)
                         rx_stage = 1
                         if rx_count > MAX_GAIT_STEPS:
@@ -630,7 +686,8 @@ try:
 
                 # A complete, verified frame.
                 ok_frames += 1
-                if last_seq >= 0 and rx_seq != (last_seq + 1) & 0xFF:
+                # The same number again is a resend, not a gap.
+                if last_seq >= 0 and rx_seq != last_seq and rx_seq != (last_seq + 1) & 0xFF:
                     seq_gaps += (rx_seq - last_seq - 1) & 0xFF
                 last_seq = rx_seq
                 full_payload = rx_end
@@ -651,16 +708,47 @@ try:
                         # So drop it here and say why; the leg keeps holding.
                         rx_buffer = []
                         prev_byte = b''
-                        uart.write("NOTHOMED,%d\n" % LEG_ID)
+                        say("NOTHOMED,%d\n" % LEG_ID)
                         continue
-                    cycle_buffer = full_payload == CYCLE_END_MARKER
-                    # An empty frame keeps whatever was already playing rather than
-                    # leaving the leg with nothing to step through.
-                    same_cycle = (cycle_buffer and rx_buffer
-                                  and prev_cycle_len == len(rx_buffer))
-                    if rx_buffer:
-                        gait_buffer = rx_buffer
+                    new_frame = rx_buffer
                     rx_buffer = []
+                    prev_byte = b''
+                    new_cyclic = full_payload == CYCLE_END_MARKER
+                    # ACKed but not played: a second copy of the frame already
+                    # playing, an empty frame, and a walking cycle for a leg that
+                    # has aborted or been stopped. Only a ramp or recovery (a
+                    # one-shot) is an answer to those two; a steering re-send that
+                    # crossed the ABORTED on the wire must not restart the leg.
+                    if (rx_seq == done_seq and rx_crc == done_crc) or not new_frame \
+                            or (new_cyclic and (has_aborted or not powered)):
+                        say("ACK,%d,%d\n" % (LEG_ID, rx_seq))
+                        continue
+                    same_cycle = (new_cyclic and cycle_buffer
+                                  and len(gait_buffer) == len(new_frame))
+                    # Where a new trajectory starts: a one-shot at its first entry,
+                    # a walking cycle at the point the other legs have reached.
+                    start_index = 0
+                    start_ms = 0
+                    if new_cyclic and rx_age != AGE_UNKNOWN:
+                        start_index = (rx_age // STEP_TICK_MS) % len(new_frame)
+                        start_ms = rx_age % STEP_TICK_MS
+                    if not same_cycle:
+                        jump_joint = None
+                        jump = MAX_START_JUMP_DEG
+                        first = new_frame[start_index]
+                        for i, name in enumerate(("roll", "pitch", "knee")):
+                            d = abs(first[i] - JOINTS[i].current_angle)
+                            if d > jump:
+                                jump = d
+                                jump_joint = name
+                        if jump_joint is not None:
+                            say("JUMP,%d,%s,%d\n" % (LEG_ID, jump_joint, int(jump)))
+                            continue
+                    say("ACK,%d,%d\n" % (LEG_ID, rx_seq))
+                    done_seq = rx_seq
+                    done_crc = rx_crc
+                    cycle_buffer = new_cyclic
+                    gait_buffer = new_frame
 
                     # KEEP THE PHASE across a re-send of the same walking cycle.
                     # The Pi rebuilds and re-sends the whole gait whenever steering
@@ -674,43 +762,47 @@ try:
                     # for an IMU-only nudge.
                     #
                     # Same length + both cyclic is the test for "this is the same
-                    # 20-step walking cycle, re-rendered". Anything else -- a
-                    # one-shot ramp, or a cycle of a different length -- starts at 0,
-                    # because a ramp genuinely has to run from its first entry.
+                    # walking cycle, re-rendered". A one-shot ramp starts at 0,
+                    # because it genuinely has to run from its first entry.
                     if same_cycle:
-                        current_step_index = current_step_index % len(gait_buffer)
                         # Step clock deliberately left alone -- see
                         # RESYNC_INTERVAL_MS. Re-aligning here on every frame is
                         # what used to freeze the gait outright.
-                        if time.ticks_diff(time.ticks_ms(), last_resync) > RESYNC_INTERVAL_MS:
-                            last_step_time = time.ticks_ms()
-                            last_resync = last_step_time
+                        now_ms = time.ticks_ms()
+                        if rx_age != AGE_UNKNOWN \
+                                and time.ticks_diff(now_ms, last_resync) > RESYNC_INTERVAL_MS:
+                            # Error between the cycle age in the frame and this
+                            # leg's own position in the cycle, shortest way round.
+                            period = len(gait_buffer) * STEP_TICK_MS
+                            here = current_step_index * STEP_TICK_MS \
+                                + time.ticks_diff(now_ms, last_step_time)
+                            off = (rx_age - here + period // 2) % period - period // 2
+                            off = max(-(STEP_TICK_MS // 2), min(STEP_TICK_MS // 2, off))
+                            last_step_time = time.ticks_add(last_step_time, -off)
+                            last_resync = now_ms
                         # A re-send of the cycle already playing is NOT a fault
                         # response, so the abort, stall and touchdown state all
                         # carry on untouched.
                     else:
-                        # A genuinely new trajectory (ramp, recovery, a cycle of a
-                        # different length) starts at its first entry, and that IS
-                        # the moment to re-align all four boards.
-                        current_step_index = 0
-                        last_step_time = time.ticks_ms()
-                        last_resync = last_step_time
-                        if gait_buffer:
-                            # ...and it is the Pi's answer to whatever went wrong,
-                            # so give the joints another go. If the jam is still
-                            # physical they re-latch STALL_TIMEOUT_S later.
-                            has_aborted = False
-                            touchdown.reset()
-                            roll_j.clear_stall()
-                            pitch_j.clear_stall()
-                            knee_j.clear_stall()
-                            # Aim at the first entry straight away. The old code
-                            # left current_targets on whatever the PREVIOUS buffer
-                            # last commanded until the first tick expired, so
-                            # every new trajectory began with up to 40 ms of
-                            # driving toward a stale pose.
-                            current_targets = gait_buffer[0]
-                    prev_byte = b''
+                        # A genuinely new trajectory (ramp, recovery, the start of
+                        # a walk): this IS the moment to re-align all four boards.
+                        current_step_index = start_index
+                        last_resync = time.ticks_ms()
+                        last_step_time = time.ticks_add(last_resync, -start_ms)
+                        # ...and it is the Pi's answer to whatever went wrong,
+                        # so give the joints another go. If the jam is still
+                        # physical they re-latch.
+                        has_aborted = False
+                        touchdown.reset()
+                        roll_j.clear_stall()
+                        pitch_j.clear_stall()
+                        knee_j.clear_stall()
+                        # Aim at the first entry straight away. The old code
+                        # left current_targets on whatever the PREVIOUS buffer
+                        # last commanded until the first tick expired, so
+                        # every new trajectory began with a tick of driving
+                        # toward a stale pose.
+                        current_targets = gait_buffer[current_step_index]
                     identified = True   # the Pi is talking to us; stop announcing
                     powered = True      # a real frame arrived -- go drive it
 
@@ -724,23 +816,36 @@ try:
         if PI_TIMEOUT_MS and not pi_lost \
                 and time.ticks_diff(time.ticks_ms(), last_pi_ms) > PI_TIMEOUT_MS:
             pi_lost = True
+            done_seq = -1           # a restarted Pi counts from 0 again
             identified = False      # start announcing again (see above)
             if gait_buffer and cycle_buffer:
                 gait_buffer = []
-                uart.write("PILOST,%d\n" % LEG_ID)
+                say("PILOST,%d\n" % LEG_ID)
 
         # 1a-2. LINK STATS. Only when something went wrong since the last report.
         if (bad_frames, seq_gaps) != link_reported \
                 and time.ticks_diff(time.ticks_ms(), last_link_report) >= 1000:
-            uart.write("LINK,%d,%d,%d,%d,%s\n" % (
+            say("LINK,%d,%d,%d,%d,%s\n" % (
                 LEG_ID, ok_frames, bad_frames, seq_gaps, last_bad_reason))
             link_reported = (bad_frames, seq_gaps)
             last_link_report = time.ticks_ms()
 
         # 1b. ANNOUNCE LEG IDENTITY until the Pi starts sending us gait frames
         if not identified and time.ticks_diff(time.ticks_ms(), last_announce) > ANNOUNCE_INTERVAL_MS:
-            uart.write("LEG,%d,%d\n" % (LEG_ID, 1 if homed else 0))
+            say("LEG,%d,%d\n" % (LEG_ID, 1 if homed else 0))
             last_announce = time.ticks_ms()
+
+        # 2a-0. RUNAWAY CHECK
+        # A joint going the wrong way at full duty (see motor_control.RUNAWAY_DEG).
+        # Its measured angle is worthless, so the zero is thrown away with it: the
+        # leg stays unpowered, refuses every motion frame, and the next POS line
+        # tells the Pi it is no longer homed. Only homing it again clears this.
+        for name, j in (("roll", roll_j), ("pitch", pitch_j), ("knee", knee_j)):
+            if j.runaway and not has_aborted:
+                say("RUNAWAY,%d,%s\n" % (LEG_ID, name))
+                has_aborted = True
+                homed = False
+                gait_buffer = []
 
         # 2a. STALL CHECK (The Abort Logic, hardware-damage branch)
         # A joint whose PID has been pinned at full duty without closing its error
@@ -755,9 +860,9 @@ try:
                 stalled_joint = name
                 break
         if stalled_joint is not None and not has_aborted:
-            uart.write("STALL,%d,%s\n" % (LEG_ID, stalled_joint))
-            msg = f"ABORTED,{roll_j.current_angle},{pitch_j.current_angle},{knee_j.current_angle}\n"
-            uart.write(msg)
+            say("STALL,%d,%s\n" % (LEG_ID, stalled_joint))
+            msg = "ABORTED,%.2f,%.2f,%.2f" % (roll_j.current_angle, pitch_j.current_angle, knee_j.current_angle)
+            say(msg)
             has_aborted = True
             gait_buffer = []
 
@@ -771,7 +876,7 @@ try:
         adc_ok = roll_i.valid and pitch_i.valid and knee_i.valid
         if not adc_ok and not adc_fault_reported:
             # Not an abort: the leg still walks, it just has no touchdown check.
-            uart.write("ADCFAULT,%d\n" % LEG_ID)
+            say("ADCFAULT,%d\n" % LEG_ID)
             adc_fault_reported = True
         elif adc_ok:
             adc_fault_reported = False
@@ -784,9 +889,9 @@ try:
             current_step_swing = gait_buffer[current_step_index][3] > 0.5
             contact_joint = touchdown.update(current_step_swing)
             if contact_joint is not None:
-                uart.write("CONTACT,%d,%s\n" % (LEG_ID, contact_joint))
-                msg = f"ABORTED,{roll_j.current_angle},{pitch_j.current_angle},{knee_j.current_angle}\n"
-                uart.write(msg)
+                say("CONTACT,%d,%s\n" % (LEG_ID, contact_joint))
+                msg = "ABORTED,%.2f,%.2f,%.2f" % (roll_j.current_angle, pitch_j.current_angle, knee_j.current_angle)
+                say(msg)
                 has_aborted = True
                 gait_buffer = []
 
@@ -806,18 +911,18 @@ try:
                 if ev is not None:
                     kind, feat = ev
                     if kind == "R":
-                        uart.write("TDCAL,%d,%d,%.2f\n" % (
+                        say("TDCAL,%d,%d,%.2f\n" % (
                             LEG_ID, learner.steps_learned, learner.loaded_level()))
                     else:
                         ref = gait_buffer[learner.ref_index]
-                        uart.write("TD,%d,%s,%s,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f\n" % (
+                        say("TD,%d,%s,%s,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f\n" % (
                             LEG_ID, kind, feat, roll_j.current_angle,
                             pitch_j.current_angle, knee_j.current_angle,
                             ref[0], ref[1], ref[2]))
                         if kind == "E" and TOUCHDOWN_ABORT:
-                            uart.write("CONTACT,%d,%s\n" % (LEG_ID, feat.split("_")[0]))
-                            msg = f"ABORTED,{roll_j.current_angle},{pitch_j.current_angle},{knee_j.current_angle}\n"
-                            uart.write(msg)
+                            say("CONTACT,%d,%s\n" % (LEG_ID, feat.split("_")[0]))
+                            msg = "ABORTED,%.2f,%.2f,%.2f" % (roll_j.current_angle, pitch_j.current_angle, knee_j.current_angle)
+                            say(msg)
                             has_aborted = True
                             gait_buffer = []
                             learner.pause()
@@ -840,8 +945,11 @@ try:
                     last_step_time = time.ticks_add(last_step_time, STEP_TICK_MS)
                 if cycle_buffer:
                     current_step_index = (current_step_index + 1) % len(gait_buffer)
-                elif current_step_index < len(gait_buffer) - 1:
-                    # One-shot trajectory (recovery): advance to the end, then hold.
+                elif current_step_index < len(gait_buffer) - 1 and max(
+                        [abs(current_targets[i] - JOINTS[i].current_angle)
+                         for i in range(3)]) < RAMP_LAG_DEG:
+                    # One-shot trajectory (ramp, recovery): advance to the end, then
+                    # hold. It waits for a leg that is not following.
                     current_step_index += 1
                 current_targets = gait_buffer[current_step_index]
 
@@ -880,7 +988,7 @@ try:
             for s in (roll_i, pitch_i, knee_i):
                 for a in s.channel_amps:
                     vals.append(int(a * 1000) if s.valid else -1)
-            uart.write("CUR,%d,%d,%d,%d,%d,%d,%d\n" % (LEG_ID, vals[0], vals[1],
+            say("CUR,%d,%d,%d,%d,%d,%d,%d\n" % (LEG_ID, vals[0], vals[1],
                                                          vals[2], vals[3], vals[4], vals[5]))
             # Pack voltage: 8 conversions once per report, not every pass, so the
             # cost is a few hundred us every CURRENT_REPORT_MS.
@@ -893,7 +1001,7 @@ try:
                 vbat_total += raw
             if not vbat_ok:
                 vbat_volts = None
-                uart.write("VBAT,%d,-1\n" % LEG_ID)
+                say("VBAT,%d,-1\n" % LEG_ID)
             else:
                 v = (vbat_total / VBAT_SAMPLES) * adc.vref / adc.FULL_SCALE / VBAT_DIVIDER * VBAT_CAL
                 if v < VBAT_PRESENT_V:
@@ -905,7 +1013,7 @@ try:
                         vbat_volts = v
                     else:
                         vbat_volts += SMOOTHING * (v - vbat_volts)
-                    uart.write("VBAT,%d,%d\n" % (LEG_ID, int(vbat_volts * 1000)))
+                    say("VBAT,%d,%d\n" % (LEG_ID, int(vbat_volts * 1000)))
         if CURRENT_LOG and time.ticks_diff(time.ticks_ms(), last_current_log) >= CURRENT_LOG_MS:
             last_current_log = time.ticks_ms()
             swing = len(current_targets) > 3 and current_targets[3] > 0.5
@@ -918,12 +1026,14 @@ try:
             r_now = roll_j.current_angle
             p_now = pitch_j.current_angle
             k_now = knee_j.current_angle
-            uart.write("POS,%d,%.2f,%.2f,%.2f,%d,%d,%d,%.1f,%.1f,%.1f\n" % (
+            say("POS,%d,%.2f,%.2f,%.2f,%d,%d,%d,%.1f,%.1f,%.1f,%d\n" % (
                 LEG_ID, r_now, p_now, k_now,
                 roll_j.enc_errors + pitch_j.enc_errors + knee_j.enc_errors,
                 1 if homed else 0, FW_VERSION,
                 current_targets[0] - r_now, current_targets[1] - p_now,
-                current_targets[2] - k_now))
+                current_targets[2] - k_now,
+                (1 if has_aborted else 0) | (2 if powered else 0)
+                | (4 if gait_buffer and cycle_buffer and not has_aborted else 0)))
 
         time.sleep_ms(1)
 
@@ -933,7 +1043,7 @@ except Exception as e:
     _crashed = True
     # Tell the Pi (best effort) and the USB console what happened.
     try:
-        uart.write("FAULT,%d\n" % LEG_ID)
+        say("FAULT,%d\n" % LEG_ID)
     except Exception:
         pass
     sys.print_exception(e)

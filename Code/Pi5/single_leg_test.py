@@ -63,7 +63,7 @@ DEFAULT_HEIGHT2    = 0.0     # stance push (cm)
 
 # Must match Pico/pico_main.py: STEP_TICK_MS (90) and FW_VERSION.
 STEP_TICK_S        = 0.090
-EXPECTED_PICO_FW   = 20261221      # link protocol 2 (see link_frame.py)
+EXPECTED_PICO_FW   = 20261224      # link protocol 3 (see link_frame.py)
 # The Pico refuses frames longer than this many entries.
 PICO_MAX_FRAMES    = 48
 
@@ -220,6 +220,7 @@ class SingleLegController:
         self.recovery_job = None        # pending recovery frame
         self.is_running   = True
         self.is_recovery  = False
+        self.relax_unconfirmed = None   # when to repeat RELAX; None = the Pico confirmed it
         self.command_queue = []         # 2-byte markers (HOME, RELAX) for the worker
         self.ramp_chunks  = []          # one-shot chunks still to send
         self.ramp_next    = 0.0         # monotonic time the next chunk may go
@@ -464,6 +465,7 @@ class SingleLegController:
             self.jog_watch = None
             self.err_count = 0
             self.command_queue.append(link_frame.RELAX_CMD)
+            self.relax_unconfirmed = time.monotonic() + 0.1
         return "RELAX sent -- motor drive off, homing kept"
 
     def reset_peaks(self):
@@ -489,6 +491,14 @@ class SingleLegController:
                     self.recovery_job = None
                 elif self.command_queue:
                     command = self.command_queue.pop(0)
+                elif self.relax_unconfirmed is not None and now >= self.relax_unconfirmed:
+                    # No RELAXED from the Pico yet: say it again. Any new move
+                    # (powered_cmd) replaces it.
+                    if self.powered_cmd or self.gait_queue or self.ramp_chunks:
+                        self.relax_unconfirmed = None
+                    else:
+                        command = link_frame.RELAX_CMD
+                        self.relax_unconfirmed = now + 0.1
                 elif self.gait_queue is not None:
                     local_gait, cycle = self.gait_queue
                     self.gait_queue = None
@@ -597,7 +607,9 @@ class SingleLegController:
             if self.ser and self.ser.is_open and self.ser.in_waiting > 0:
                 try:
                     line = self.ser.readline().decode('utf-8', errors='ignore').strip()
-                    self.handle_line(line)
+                    line, checked = link_frame.check_line(line)
+                    if checked or line.startswith("LEG,"):
+                        self.handle_line(line)
                 except Exception as e:
                     print(f"[SERIAL] Read error: {e}")
             time.sleep(0.005)
@@ -615,8 +627,11 @@ class SingleLegController:
         elif line.startswith("HOMED,"):
             with self.serial_lock:
                 self.homed = True
+                self.leg_pose = None    # measured from the old zero; wait for the next
             self.log("[HOME] Leg homed. Jog each joint to check polarity, then START.")
-        elif line.startswith(("STALL,", "CONTACT,", "NOTHOMED,", "PILOST,", "FAULT,",
+        elif line.startswith("RELAXED,"):
+            self.relax_unconfirmed = None
+        elif line.startswith(("STALL,", "RUNAWAY,", "JUMP,", "CONTACT,", "NOTHOMED,", "PILOST,", "FAULT,",
                               "ADCFAULT,", "TDCAL,")):
             self.log(f"[PICO] {line}")
         elif line.startswith("TD,"):
@@ -703,8 +718,9 @@ class SingleLegController:
                     if abs(jw['delta']) >= 3:
                         self.jog_ok[jw['joint']] = False
                     trip = (f"POLARITY WRONG on {jw['joint']}: commanded {jw['delta']:+.0f} deg, "
-                            f"it moved {moved * sign:+.1f}. Flip that joint's reverse flag in "
-                            "pico_main.py (or swap its encoder A/B or motor wires).")
+                            f"it moved {moved * sign:+.1f}. If it ran away from the target, swap "
+                            "that joint's encoder A/B wires or its motor wires; the reverse "
+                            "flag cannot fix that.")
                     self.jog_watch = None
                 elif now >= jw['until']:
                     if abs(jw['delta']) >= 3:
@@ -771,7 +787,7 @@ class SingleLegController:
         with self.serial_lock:
             fw = self.tele['fw']
         return (f"Pico firmware {fw if fw is not None else '(not reported yet)'} does not "
-                f"match {EXPECTED_PICO_FW}. Reflash the Pico (link protocol 2).")
+                f"match {EXPECTED_PICO_FW}. Reflash the Pico (link protocol 3).")
 
     def snapshot(self):
         with self.serial_lock:

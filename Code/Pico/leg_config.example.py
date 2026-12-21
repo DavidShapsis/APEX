@@ -4,7 +4,10 @@
 
 LEG_ID = 0                   # 0 FL, 1 FR, 2 RR, 3 RL. Already set by the UF2; do not change.
 
-# Joint direction: set True for a joint whose motor or encoder runs the wrong way.
+# Joint direction: set True for a joint that moves the wrong way but holds its position
+# properly. It flips motor and encoder together. A joint that runs away from its target
+# (RUNAWAY) has a motor and encoder that disagree: swap that encoder's A and B wires, or the
+# two motor wires, instead.
 # ROLL_REVERSE = False
 # PITCH_REVERSE = False
 # KNEE_REVERSE = False
@@ -34,3 +37,7 @@ LEG_ID = 0                   # 0 FL, 1 FR, 2 RR, 3 RL. Already set by the UF2; d
 # controller starts. 0 skips the wait.
 # BOOT_WINDOW_S = 6
 # PI_TIMEOUT_MS = 1000
+# A move that starts further than this (degrees) from where the leg is gets refused.
+# MAX_START_JUMP_DEG = 35.0
+# Largest motor duty (0 to 1) before the leg has been homed.
+# UNHOMED_POWER = 0.25

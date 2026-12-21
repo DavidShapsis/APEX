@@ -52,6 +52,29 @@ STALL_TIMEOUT_S = 1.5
 # that belt stretch and gearbox backlash -- which let the motor wind a couple of
 # degrees each way against a jammed joint -- are not mistaken for motion.
 STALL_PROGRESS_DEG = 5.0
+# Second, faster stall test: wanting full duty with not a single encoder count
+# for this long. A dead encoder looks exactly like a jam to the
+# count above, but its motor is really spinning (up to 360 deg/s on roll and
+# pitch), so 1.5 s of it is well over a full turn of the joint.
+STALL_NO_COUNT_S = 0.5
+# Third stall test, for a joint jammed near the middle of its stride. The target
+# passes it so often that it is at full duty too little for the clock above. So
+# compare movement instead: the target has covered this many degrees while the
+# shaft stayed inside STALL_PROGRESS_DEG. A joint that follows cannot do that: the
+# target covers at most the shaft's 5 deg plus the deadband on each side, 7 deg.
+# Lag adds to that for a moment, so it has to last STALL_FOLLOW_S, counted only
+# while the joint is more than STALL_FOLLOW_ERR_DEG off its target.
+STALL_FOLLOW_DEG = 12.0
+STALL_FOLLOW_S = 0.6
+STALL_FOLLOW_ERR_DEG = 2.0
+
+# --- Runaway detection -------------------------------------------------------
+# The measured angle has moved this far AGAINST the drive while the output was
+# saturated the whole time. That is what a motor or encoder wired the wrong way
+# round looks like (positive feedback: the joint would spin until it hits
+# something), or a joint being overpowered. The stall test cannot see it, since
+# the shaft is turning. Larger than the coast after a full-speed reversal.
+RUNAWAY_DEG = 20.0
 # Largest single step added to the stall clock, so one long gap between calls
 # (drive cut, a slow pass) cannot count as a long stall.
 _STALL_MAX_DT_US = 20000
@@ -158,6 +181,8 @@ class JointController:
         # ~260/s to ~12/s, time at full duty from 58% to 20%, and tracking error
         # improves as well. Reinstate only with a filtered derivative.
         self.kd = 0.0
+        # Largest duty this joint may use, 0..1 (pico_main: less until homed).
+        self.max_power = 1.0
 
         # Keeps the I term alone from saturating the +/-1.0 output range.
         self.integral_limit = 1.0 / self.ki
@@ -176,6 +201,18 @@ class JointController:
         self._stall_last = time.ticks_us()
         # Encoder count at the last point the shaft was seen to have moved.
         self._stall_steps = self._steps
+        # Microseconds at full duty without one encoder count (STALL_NO_COUNT_S).
+        self._still_us = 0
+        self._still_steps = self._steps
+        # Range of the target and of the shaft since the shaft last covered
+        # STALL_PROGRESS_DEG, and how long the target has been out of its reach.
+        self._follow = None
+        self._follow_us = 0
+        # Runaway latch (RUNAWAY_DEG). Its angle cannot be trusted afterwards, so
+        # only zero_at() -- homing the leg again -- clears it.
+        self.runaway = False
+        self._run_dir = 0
+        self._run_ref = 0.0
         # Encoder movement that counts as "the shaft is turning", in ticks.
         self._stall_move_ticks = max(1, int(STALL_PROGRESS_DEG * self.ticks_per_degree))
 
@@ -190,14 +227,55 @@ class JointController:
         self.integral = 0
         self.prev_error = None
         self.last_time = time.ticks_us()
+        self._follow = None
 
     def clear_stall(self):
         self.stalled = False
         self._stall_us = 0
         self._stall_last = time.ticks_us()
         self._stall_steps = self._steps
+        self._still_us = 0
+        self._still_steps = self._steps
+        self._follow = None
+        self._run_dir = 0
 
-    def _update_stall(self, now, error, saturated):
+    def _update_runaway(self, current, direction):
+        """Latch self.runaway when the joint has gone RUNAWAY_DEG the wrong way
+        against a saturated output. direction: +1 / -1 while the output is
+        saturated that way, 0 while it is not."""
+        if direction == 0 or direction != self._run_dir:
+            self._run_dir = direction
+            self._run_ref = current
+            return
+        travel = (current - self._run_ref) * direction
+        if travel > 0:
+            self._run_ref = current         # going the right way: move the mark
+        elif travel <= -RUNAWAY_DEG:
+            self.runaway = True
+
+    def _update_follow(self, dt, target, current):
+        """Latch self.stalled when the target moves and the shaft does not
+        (STALL_FOLLOW_*). dt in microseconds."""
+        w = self._follow        # [target min, target max, shaft min, shaft max]
+        if w is not None:
+            if current < w[2]:
+                w[2] = current
+            elif current > w[3]:
+                w[3] = current
+        if w is None or w[3] - w[2] >= STALL_PROGRESS_DEG:
+            self._follow = [target, target, current, current]
+            self._follow_us = 0
+            return
+        if target < w[0]:
+            w[0] = target
+        elif target > w[1]:
+            w[1] = target
+        if w[1] - w[0] >= STALL_FOLLOW_DEG and abs(target - current) >= STALL_FOLLOW_ERR_DEG:
+            self._follow_us += dt
+            if self._follow_us >= STALL_FOLLOW_S * 1000000:
+                self.stalled = True
+
+    def _update_stall(self, now, target, current, saturated):
         """Latch self.stalled when the output has been pinned with the shaft still.
 
         See the STALL_* notes at the top of the file. In short:
@@ -210,16 +288,28 @@ class JointController:
 
         A jam trips after STALL_TIMEOUT_S of net saturated time. A healthy joint
         cannot: whenever it is saturated it is also moving, which clears the
-        clock long before the timeout.
+        clock long before the timeout. _update_follow() catches the jams that
+        saturate the output too rarely for this.
         """
+        error = target - current
         dt = time.ticks_diff(now, self._stall_last)
         self._stall_last = now
         if dt < 0:
             dt = 0
         elif dt > _STALL_MAX_DT_US:
             dt = _STALL_MAX_DT_US
+        self._update_follow(dt, target, current)
 
         steps = self._steps
+        if saturated and steps == self._still_steps:
+            self._still_us += dt
+            if self._still_us >= STALL_NO_COUNT_S * 1000000:
+                self.stalled = True
+                return
+        else:
+            self._still_us = 0
+            self._still_steps = steps
+
         if abs(steps - self._stall_steps) >= self._stall_move_ticks:
             self._stall_steps = steps
             self._stall_us = 0
@@ -280,6 +370,7 @@ class JointController:
         machine.enable_irq(irq_state)
         self.integral = 0
         self.prev_error = None
+        self.runaway = False
         self.clear_stall()
 
     @property
@@ -316,11 +407,11 @@ class JointController:
             self.last_time = time.ticks_us()
             return
 
-        # Latched stall: hold both PWMs at zero. pico_main sees self.stalled and
+        # Latched stall or runaway: hold both PWMs at zero. pico_main sees self.stalled and
         # raises ABORTED, which cuts drive to the whole leg and asks the Pi for a
         # recovery path; until something calls clear_stall() this joint is dead
         # rather than grinding at full duty.
-        if self.stalled:
+        if self.stalled or self.runaway:
             self.forward_pwm.duty_u16(0)
             self.backward_pwm.duty_u16(0)
             self.last_time = time.ticks_us()
@@ -372,12 +463,14 @@ class JointController:
                 output *= ramp
 
         # 5. Clamp power output
-        pwr = max(-1.0, min(1.0, output))
+        pwr = max(-self.max_power, min(self.max_power, output))
 
         # Saturation is measured on the PRE-clamp output, so this asks "the PID
         # wanted more than full duty", not "the duty happens to be 1.0".
-        self._update_stall(now, error, abs(output) >= 1.0)
-        if self.stalled:
+        saturated = abs(output) >= 1.0
+        self._update_stall(now, target_angle, current, saturated)
+        self._update_runaway(current, (1 if output > 0 else -1) if saturated else 0)
+        if self.stalled or self.runaway:
             self.forward_pwm.duty_u16(0)
             self.backward_pwm.duty_u16(0)
             self.prev_error = error

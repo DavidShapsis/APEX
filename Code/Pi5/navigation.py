@@ -205,9 +205,8 @@ class CompassReader:
         roll_deg / pitch_deg (from the IMU) tilt-compensate the reading. The
         body pitches and rolls every gait step; without this the heading
         oscillates with the stride. When both are 0 the result is identical to
-        the old flat-mount atan2(y, x). Frame assumed: x forward, y right,
-        z down, roll about x, pitch about y -- verify the signs if a bench
-        heading check ever shows the turn direction inverted.
+        the old flat-mount atan2(y, x). Signs are the robot's usual ones: right
+        side down is positive roll, nose up is positive pitch (see imu.ROLL_SIGN).
         """
         sample = self._read_xyz()
         if sample is None:
@@ -225,14 +224,18 @@ class CompassReader:
         # the horizontal plane before the atan2. At roll = pitch = 0 this
         # reduces exactly to atan2(y, x) -- identical to the old flat-mount code.
         roll = math.radians(roll_deg)
-        pitch = math.radians(pitch_deg)
+        # In the plain-calibration frame (x forward, y LEFT, z UP) a positive
+        # rotation about y is nose DOWN, so the robot's pitch changes sign there.
+        # In the --auto-mount frame (x forward, y right, z down) it is nose up.
+        frd = self.cal is not None and self.cal.frame == "frd"
+        pitch = math.radians(pitch_deg if frd else -pitch_deg)
         cr, sr = math.cos(roll), math.sin(roll)
         cp, sp = math.cos(pitch), math.sin(pitch)
         xh = x * cp + y * sr * sp + z * cr * sp
         yh = y * cr - z * sr
         # Calibrations made with --auto-mount are in x forward / y right / z down,
         # where heading is atan2(-y, x). Plain ones keep the original atan2(y, x).
-        sgn = -1.0 if (self.cal is not None and self.cal.frame == "frd") else 1.0
+        sgn = -1.0 if frd else 1.0
         heading = math.degrees(math.atan2(sgn * yh, xh))
         return (heading + self.declination_deg + 360.0) % 360.0
 
