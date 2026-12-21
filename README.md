@@ -163,17 +163,17 @@ It never moves a motor and only listens to the Picos. Most checks need exclusive
 
 ### Pico Firmware
  
-The leg controllers are Raspberry Pi Pico 2 boards (RP2350). Flash each one with the MicroPython build for the Pico 2, then copy the contents of `Code/Pico/` to the Pico filesystem. The main loop starts automatically on boot. **The legs do not move on their own** -- each Pico just holds its power-on position under light PID until it's homed. From the web dashboard: home each leg individually, then **Stand**, then **Go**. A **Stop** control cuts motor power without losing homing. Home is only accepted while the robot is stopped, and a Pico refuses all motion until it has been homed since it last powered up.
+The leg controllers are Raspberry Pi Pico 2 boards (RP2350). Each one is flashed with a single UF2 that contains MicroPython and all of `Code/Pico/` with that leg's number set: hold BOOTSEL, plug it in, and copy that leg's UF2 (`apex_leg0_FL`, `apex_leg1_FR`, `apex_leg2_RR` or `apex_leg3_RL`, from the latest Release or `Code/Pico/firmware/uf2/`) onto the drive. The Python files then appear on the Pico and can be edited in Thonny. See `Code/Pico/README_UF2.md`. The main loop starts automatically on boot. **The legs do not move on their own** -- each Pico just holds its power-on position under light PID until it's homed. From the web dashboard: home each leg individually, then **Stand**, then **Go**. A **Stop** control cuts motor power without losing homing. Home is only accepted while the robot is stopped, and a Pico refuses all motion until it has been homed since it last powered up.
 
 ---
 
 ### ⚠ Before powering the motors
  
 - **Re-flash all four Picos and update the Pi in the same session.** The Pi sends a heartbeat the firmware now requires, Stand ramps from the position each Pico reports, and the Pico refuses motion until homed, so old firmware with new Pi code (or the reverse) will not work. See the banners in `ENGINEERING_NOTES.md`.
-- **`ENABLE_WATCHDOG = True` in `pico_main.py`** resets a board about 2 s after you stop the script in Thonny. Set it to `False` for bench sessions in the REPL, and back to `True` before the robot carries its weight.
+- **The watchdog resets a running board about 2 s after you stop it in Thonny**, so Thonny shows "connection lost". This is expected. To open a board, click Thonny's red Stop/restart button (it works even after "connection lost" has appeared); see "Getting into the REPL" in `Code/Pico/README_UF2.md`. For bench sessions set `ENABLE_WATCHDOG = False` in that board's `leg_config.py`, and back to `True` before the robot carries its weight.
 - **Copy every file in `Code/Pico/`** to each board, including `mcp3208.py`, `current_sense.py` and `contact_detect.py`.
 - **The touchdown abort ships disabled** (`TOUCHDOWN_AMPS` all `None` in `pico_main.py`); uncalibrated placeholders tripped on the first swing. To turn it on, log each joint's current on the stand with the foot swinging in the air and then pressed down, and set each threshold between the two. Do this after flashing the current-channel fix. See `ENGINEERING_NOTES.md` → *Ground contact — current sensing replaced the FSR*.
-- **Set `LEG_ID`** on each board — all four currently ship as `0`.
+- **Flash the matching UF2 on each board.** The leg number is set in each `apex_leg0_FL` through `apex_leg3_RL`, so a wrong file puts two boards on the same leg. The Pi logs the leg map it detects; check it before any powered walking. Per-board settings such as joint reverse go in that board's `leg_config.py` (see `Code/Pico/README_UF2.md`).
 - **Check the IMU roll/pitch signs on a stand.** Levelling assumes right-side-down is positive roll and nose-up is positive pitch. If either axis is bolted in backwards the correction is positive feedback and will drive the robot over. The dashboard's **Diagnostics** panel shows the live readings; steps are in `ENGINEERING_NOTES.md` → *Before you walk it*.
  
 ---

@@ -1,8 +1,8 @@
 name: Build Pico firmware UF2
 
-# Runs only when you push a tag like pico-v1.0, when Code/Pico changes on main
-# (build check only), or by hand. It never commits to the repo, so it cannot
-# cause push conflicts with your local work.
+# Runs when you push a tag like pico-v1.0 (publishes a Release), when Code/Pico
+# changes on main (build check only), or by hand. It never commits to the repo,
+# so it cannot cause push conflicts with your local work.
 on:
   push:
     branches: [main]
@@ -11,24 +11,28 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write   # needed only to attach the UF2 to a release
+  contents: write   # needed only to attach the UF2s to a release
 
 jobs:
   build:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Build UF2
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install littlefs-python
+      - name: Build the four leg UF2s
         run: bash Code/Pico/firmware/build.sh
       - uses: actions/upload-artifact@v4
         with:
-          name: apex_pico_firmware
-          path: Code/Pico/firmware/out/apex_pico_firmware.uf2
+          name: apex_pico_uf2
+          path: Code/Pico/firmware/out/*.uf2
       - name: Attach to release (tags only)
         if: startsWith(github.ref, 'refs/tags/pico-v')
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "${{ github.ref_name }}" Code/Pico/firmware/out/apex_pico_firmware.uf2 \
+          gh release create "${{ github.ref_name }}" Code/Pico/firmware/out/*.uf2 \
             --title "Pico firmware ${{ github.ref_name }}" \
-            --notes "Flash apex_pico_firmware.uf2 to each Pico 2, then add leg_config.py. See Code/Pico/README_UF2.md."
+            --notes "Flash the UF2 that matches the leg: apex_leg0_FL, apex_leg1_FR, apex_leg2_RR, apex_leg3_RL. See Code/Pico/README_UF2.md."

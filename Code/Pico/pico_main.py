@@ -18,20 +18,44 @@ from touchdown_learn import TouchdownLearner
 # so the UART wiring order stops mattering. But two boards sharing a value, or one
 # set to the wrong corner, produces a wrong gait phase and the robot falls over.
 # The Pi logs the map it detects -- check it before any powered walking.
-# Per-board values live in leg_config.py on the Pico's own filesystem (see
-# README_UF2.md), so the same firmware image runs on every leg. If that file is
-# missing or invalid, the board halts with the motors off instead of guessing.
+# Where the values come from. Each apex_legN UF2 puts a leg_config.py on the Pico
+# containing that board's LEG_ID. Edit that file to override ANY setting named
+# below (joint reverse, gear ratios, ...). See leg_config.example.py.
 try:
-    import leg_config as _cfg
-    LEG_ID = int(_cfg.LEG_ID)
+    import leg_config as _usr
+except ImportError:
+    _usr = None
+
+
+def _cfg(name, default=None):
+    """leg_config.py on the Pico if it sets the name, else the default."""
+    if _usr is not None and hasattr(_usr, name):
+        return getattr(_usr, name)
+    return default
+
+
+try:
+    LEG_ID = int(_cfg("LEG_ID"))
     if LEG_ID not in (0, 1, 2, 3):
         raise ValueError("LEG_ID must be 0, 1, 2 or 3")
 except Exception as _e:
     import time as _t
     while True:
-        print("NO VALID leg_config.py on this Pico:", _e)
-        print("Create leg_config.py containing: LEG_ID = 0   (0=FL 1=FR 2=RR 3=RL)")
+        print("NO VALID LEG_ID in leg_config.py:", _e)
+        print("Reflash an apex_legN UF2, or put this in leg_config.py: LEG_ID = 0  (0 FL, 1 FR, 2 RR, 3 RL)")
         _t.sleep(2)
+
+# Startup window. The hardware watchdog (below) cannot be stopped once it starts, so
+# a board that boots straight into the controller cannot be reached from Thonny: it
+# resets itself ~2 s after you press Stop. For BOOT_WINDOW_S seconds nothing has
+# started yet, so Stop (Ctrl-C) here drops to a stable REPL, where leg_config.py can
+# be edited. Set BOOT_WINDOW_S = 0 in leg_config.py to skip it.
+BOOT_WINDOW_S = _cfg("BOOT_WINDOW_S", 6)
+if BOOT_WINDOW_S:
+    print("APEX leg %d: controller starts in %d s. Press Stop (Ctrl-C) now to stay in the REPL."
+          % (LEG_ID, BOOT_WINDOW_S))
+    for _i in range(int(BOOT_WINDOW_S * 10)):
+        time.sleep_ms(100)
 # ==============================================================================
 
 # ==============================================================================
@@ -47,7 +71,7 @@ except Exception as _e:
 # script from Thonny resets the board about two seconds later. Set this to False
 # for bench sessions where you want to stay in the REPL; set it back to True
 # before the robot carries its own weight.
-ENABLE_WATCHDOG = getattr(_cfg, "ENABLE_WATCHDOG", True)   # leg_config.py may set False for bench work
+ENABLE_WATCHDOG = _cfg("ENABLE_WATCHDOG", True)   # leg_config.py may set False for bench work
 WATCHDOG_MS = 2000          # inside the watchdog's range on RP2350 (and RP2040)
 
 # Pi-link timeout. The Pi sends a 2-byte heartbeat (HEARTBEAT_MARKER) every
@@ -59,7 +83,7 @@ WATCHDOG_MS = 2000          # inside the watchdog's range on RP2350 (and RP2040)
 #
 # Requires the matching pi5_main.py (or single_leg_test.py), which send the
 # heartbeat. Against older Pi code, set this to 0 to disable the check.
-PI_TIMEOUT_MS = 1000
+PI_TIMEOUT_MS = _cfg("PI_TIMEOUT_MS", 1000)
 
 # Firmware version, sent in every POS line and shown on the dashboard.
 # pi5_main.EXPECTED_PICO_FW must match: a board that was missed in a reflash
@@ -71,9 +95,9 @@ FW_VERSION = 20261211
 # Belt reduction between each gearbox shaft and its joint: joint pulley teeth /
 # motor pulley teeth. 1.0 means equal pulleys. If a joint's pulleys differ, put
 # the real ratio here -- otherwise every angle on that joint is scaled wrong.
-ROLL_BELT_RATIO = 1.0
-PITCH_BELT_RATIO = 1.0
-KNEE_BELT_RATIO = 1.0
+ROLL_BELT_RATIO = _cfg("ROLL_BELT_RATIO", 1.0)
+PITCH_BELT_RATIO = _cfg("PITCH_BELT_RATIO", 1.0)
+KNEE_BELT_RATIO = _cfg("KNEE_BELT_RATIO", 1.0)
 
 # Gearbox ratio of each joint's goBILDA 5203 motor = encoder pulses per output
 # shaft revolution / 28 (the spec sheets give 2786.2 for the 60 RPM motor and
@@ -85,21 +109,26 @@ KNEE_BELT_RATIO = 1.0
 # If a joint is fitted with a different motor, change its ratio here -- a wrong
 # ratio scales every angle on that joint (a 99.5:1 motor driven as 188.6:1
 # moves 1.9x too far).
-ROLL_GEAR_RATIO = 99.5
-PITCH_GEAR_RATIO = 99.5
-KNEE_GEAR_RATIO = 188.6
+ROLL_GEAR_RATIO = _cfg("ROLL_GEAR_RATIO", 99.5)
+PITCH_GEAR_RATIO = _cfg("PITCH_GEAR_RATIO", 99.5)
+KNEE_GEAR_RATIO = _cfg("KNEE_GEAR_RATIO", 188.6)
 
 print("Imports successful")
 
+# Set True (in leg_config.py) for a joint whose motor or encoder runs the wrong way.
+ROLL_REVERSE = _cfg("ROLL_REVERSE", False)
+PITCH_REVERSE = _cfg("PITCH_REVERSE", False)
+KNEE_REVERSE = _cfg("KNEE_REVERSE", False)
+
 # --- Setup Joints ---
 roll_j  = JointController(rpwm_pin=3, lpwm_pin=2, en_pin=6, enc_a_pin=4, enc_b_pin=5,
-                          gear_ratio=ROLL_GEAR_RATIO, ppr=28, reverse=False, initial_angle=0,
+                          gear_ratio=ROLL_GEAR_RATIO, ppr=28, reverse=ROLL_REVERSE, initial_angle=0,
                           external_reduction=ROLL_BELT_RATIO)
 pitch_j = JointController(rpwm_pin=11, lpwm_pin=10, en_pin=7, enc_a_pin=8, enc_b_pin=9,
-                          gear_ratio=PITCH_GEAR_RATIO, ppr=28, reverse=False, initial_angle=0,
+                          gear_ratio=PITCH_GEAR_RATIO, ppr=28, reverse=PITCH_REVERSE, initial_angle=0,
                           external_reduction=PITCH_BELT_RATIO)
 knee_j  = JointController(rpwm_pin=15, lpwm_pin=14, en_pin=22, enc_a_pin=12, enc_b_pin=13,
-                          gear_ratio=KNEE_GEAR_RATIO, ppr=28, reverse=False, initial_angle=0,
+                          gear_ratio=KNEE_GEAR_RATIO, ppr=28, reverse=KNEE_REVERSE, initial_angle=0,
                           external_reduction=KNEE_BELT_RATIO)
 JOINTS = (roll_j, pitch_j, knee_j)
 print("Joint Controllers setup successful")
@@ -169,7 +198,7 @@ for s in (roll_i, pitch_i, knee_i):
 # swings with its foot in the air, then again with the foot pressed down
 # mid-swing, and set each threshold between the two. Knee note (188:1 motor):
 # the same motor current is 1.9x the joint torque it was on the 99.5:1.
-TOUCHDOWN_AMPS = {"roll": None, "pitch": None, "knee": None}
+TOUCHDOWN_AMPS = _cfg("TOUCHDOWN_AMPS", {"roll": None, "pitch": None, "knee": None})
 touchdown = TouchdownDetector(
     sensors={"roll": roll_i, "pitch": pitch_i, "knee": knee_i},
     thresholds_amps=TOUCHDOWN_AMPS)
@@ -188,8 +217,8 @@ touchdown = TouchdownDetector(
 # TOUCHDOWN_ABORT False = report only: the leg keeps walking exactly as before.
 # Set it True to also abort on an early contact (same path as CONTACT above),
 # after the TD reports have been checked against reality.
-AUTO_TOUCHDOWN = True
-TOUCHDOWN_ABORT = False
+AUTO_TOUCHDOWN = _cfg("AUTO_TOUCHDOWN", True)
+TOUCHDOWN_ABORT = _cfg("TOUCHDOWN_ABORT", False)
 learner = TouchdownLearner(
     features=(("knee_i", 0.3, False), ("pitch_i", 0.3, False),
               ("knee_err", 2.0, True), ("pitch_err", 2.0, True)),
@@ -219,7 +248,7 @@ POSITION_REPORT_MS = 200
 last_position_report = time.ticks_add(time.ticks_ms(), POSITION_REPORT_MS // 2)
 # Same readings to USB (Thonny) for bench calibration. Off for real runs: a USB
 # host that holds the port open without reading can block print().
-CURRENT_LOG = False
+CURRENT_LOG = _cfg("CURRENT_LOG", False)
 CURRENT_LOG_MS = 100
 last_current_log = time.ticks_ms()
 adc_fault_reported = False
@@ -237,7 +266,7 @@ VBAT_DIVIDER = 10.0 / 40.0      # R_bottom / (R_top + R_bottom)
 # Multiplier for resistor tolerance and vref error. Set it from a multimeter
 # reading of the pack: VBAT_CAL = meter volts / reported volts. Per Pico, since
 # each divider has its own resistors.
-VBAT_CAL = getattr(_cfg, "VBAT_CAL", 1.0)   # per-Pico, set in leg_config.py
+VBAT_CAL = _cfg("VBAT_CAL", 1.0)   # per-Pico, set in leg_config.py
 # Below this the channel counts as grounded (no divider on this ADC) or the pack
 # as disconnected, and nothing is sent. Well under a flat 3S pack (~9 V).
 VBAT_PRESENT_V = 5.0
