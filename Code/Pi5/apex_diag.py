@@ -699,8 +699,8 @@ def check_compass_spin():
          f"X range {rx:.0f} counts, Y range {ry:.0f} counts, ratio {ratio:.2f} (1.00 is a perfect circle)",
          f"Hard-iron offset (counts)  x {cx:.0f}  y {cy:.0f}",
          f"Heading coverage {len(bins)} of 12 sectors",
-         "A big offset or a low ratio means interference near the sensor. The driver does not apply "
-         "these corrections, so heading error grows with them."]
+         "A big offset or a low ratio means interference near the sensor. Run compass_cal.py "
+         "to save a correction; CompassReader applies it automatically (these numbers are raw)."]
     if len(bins) < 10:
         return Result(WARN, f"only {len(bins)}/12 sectors covered; turn through a full circle", d)
     st = PASS if ratio > 0.8 else WARN if ratio > 0.6 else FAIL

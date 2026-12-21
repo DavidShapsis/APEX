@@ -89,7 +89,10 @@ PI_TIMEOUT_MS = _cfg("PI_TIMEOUT_MS", 1000)
 # pi5_main.EXPECTED_PICO_FW must match: a board that was missed in a reflash
 # then shows up as the wrong version instead of misbehaving quietly. Bump both
 # together whenever this firmware changes.
-FW_VERSION = 20261211
+# 20261220: link protocol 2 (frame header, CRC-16 and sequence number, see
+# Pi5/link_frame.py). It is NOT compatible with Pi code that sends protocol 1.
+# 20261221: Home, Stop and the heartbeat are 4 bytes (marker + CRC-16 of it).
+FW_VERSION = 20261221
 # ==============================================================================
 
 # Belt reduction between each gearbox shaft and its joint: joint pulley teeth /
@@ -287,6 +290,43 @@ CYCLE_END_MARKER = b'\xFF' * 16     # gait: loop the buffer indefinitely
 ONESHOT_END_MARKER = b'\xFE' * 16   # recovery: hold on the final step
 PAYLOAD_SIZE = 16
 ANGLE_LIMIT = 360.0
+
+# Link protocol 2 (the Pi's copy is Pi5/link_frame.py, keep them identical):
+#
+#     AA AA | seq | count | step x count | end marker | crc16 big endian
+#
+# crc16 is CRC-16/CCITT-FALSE over seq, count, every step and the end marker.
+# A frame whose length or CRC is wrong is dropped whole and counted; the leg
+# keeps playing what it already had. Before this a bit error inside a step
+# could become a wrong but plausible angle that went straight to the motors.
+def _make_crc_table():
+    table = []
+    for i in range(256):
+        c = i << 8
+        for _ in range(8):
+            c = ((c << 1) ^ 0x1021) & 0xFFFF if c & 0x8000 else (c << 1) & 0xFFFF
+        table.append(c)
+    return table
+
+
+_CRC_TABLE = _make_crc_table()
+
+
+def crc16(data, crc=0xFFFF):
+    for b in data:
+        crc = ((crc << 8) & 0xFFFF) ^ _CRC_TABLE[(crc >> 8) ^ b]
+    return crc
+
+
+def cmd_check(marker):
+    c = crc16(marker)
+    return bytes(((c >> 8) & 0xFF, c & 0xFF))
+
+
+# Standard check value for CRC-16/CCITT-FALSE. A wrong table must stop the
+# board at boot, not quietly reject every frame the Pi ever sends.
+if crc16(b"123456789") != 0x29B1:
+    raise RuntimeError("CRC table is wrong")
 # Desync guard, not a design limit: an overlong frame means the stream lost
 # sync mid-payload, and this stops the buffer growing until MemoryError.
 # It MUST stay above every frame the Pi legitimately sends, and the biggest of
@@ -336,6 +376,23 @@ gait_buffer = []
 # is complete, which is also what makes a desynced or truncated frame harmless.
 rx_buffer = []
 is_receiving = False
+# Protocol 2 frame parser state. rx_stage: 0 = header (seq, count), 1 = steps
+# and the end marker, 2 = the two CRC bytes.
+rx_stage = 0
+rx_seq = 0
+rx_count = 0
+rx_crc = 0
+rx_end = b''
+# Link health, reported as LINK,<id>,<ok>,<bad>,<gaps>,<last reason> whenever
+# bad or gaps changes (at most once a second). `gaps` counts frames that never
+# arrived at all, i.e. the sequence number skipped.
+last_seq = -1
+ok_frames = 0
+bad_frames = 0
+seq_gaps = 0
+last_bad_reason = "-"
+link_reported = (0, 0)
+last_link_report = time.ticks_ms()
 has_aborted = False
 cycle_buffer = True
 current_step_index = 0
@@ -374,6 +431,10 @@ STEP_TICK_MS = 90
 last_step_time = time.ticks_ms()
 last_resync = time.ticks_ms()
 prev_byte = b''
+# A command marker was seen; its two CRC bytes are still arriving.
+cmd_pending = None
+cmd_got = b''
+cmd_ms = 0
 
 # --- Pi link supervision ---
 # Time of the last VALID thing heard from the Pi: a marker or a well-formed
@@ -423,15 +484,37 @@ try:
                 # from an odd-byte misalignment, because the marker and the payload
                 # are both even-length so the pairing parity never shifts.
                 if not uart.any():
+                    if cmd_pending is not None and time.ticks_diff(
+                            time.ticks_ms(), cmd_ms) > RX_FRAME_TIMEOUT_MS:
+                        cmd_pending = None      # the CRC bytes never came
                     break
                 byte = uart.read(1)
-                candidate = prev_byte + byte
+                if cmd_pending is not None:
+                    # Home, Stop and the heartbeat are marker + CRC-16 of the
+                    # marker. Act only when both CRC bytes match; anything else
+                    # is line noise and is dropped without effect.
+                    cmd_got += byte
+                    if len(cmd_got) < 2:
+                        continue
+                    candidate = cmd_pending if cmd_got == cmd_check(cmd_pending) else b''
+                    cmd_pending = None
+                    prev_byte = b''
+                else:
+                    candidate = prev_byte + byte
+                    if candidate == HOME_MARKER or candidate == RELAX_MARKER \
+                            or candidate == HEARTBEAT_MARKER:
+                        cmd_pending = candidate
+                        cmd_got = b''
+                        cmd_ms = time.ticks_ms()
+                        prev_byte = b''
+                        continue
                 if candidate == START_MARKER:
                     # Remember what was playing so the end-marker handler can tell a
                     # re-send of the walking cycle from a genuinely new trajectory.
                     prev_cycle_len = len(gait_buffer) if cycle_buffer else 0
                     rx_buffer = []
                     is_receiving = True
+                    rx_stage = 0
                     # Nothing is cleared here any more. This used to reset the
                     # abort latch, the stall latches and the touchdown detector
                     # on EVERY start marker -- but the Pi re-sends the walking
@@ -481,15 +564,76 @@ try:
                 else:
                     prev_byte = byte
             else:
-                if uart.any() < PAYLOAD_SIZE:
+                # Frame body (link protocol 2). Anything wrong -- a bad count, a
+                # step that is not a plausible angle, an end marker in the wrong
+                # place, a CRC mismatch, or the frame stopping part-way -- drops
+                # the staged copy and goes back to scanning for a start marker.
+                # The leg keeps playing whatever it already had.
+                bad_reason = None
+                frame_done = False
+                need = PAYLOAD_SIZE if rx_stage == 1 else 2
+                if uart.any() < need:
                     if time.ticks_diff(time.ticks_ms(), last_rx_ms) > RX_FRAME_TIMEOUT_MS:
-                        # The frame stopped arriving. Drop the staged copy and go
-                        # back to scanning; whatever was playing keeps playing.
-                        rx_buffer = []
-                        is_receiving = False
-                        prev_byte = b''
-                    break
-                full_payload = uart.read(PAYLOAD_SIZE)
+                        bad_reason = "timeout"
+                    else:
+                        break
+                else:
+                    chunk = uart.read(need)
+                    last_rx_ms = time.ticks_ms()
+                    if rx_stage == 0:
+                        rx_seq = chunk[0]
+                        rx_count = chunk[1]
+                        rx_crc = crc16(chunk)
+                        rx_stage = 1
+                        if rx_count > MAX_GAIT_STEPS:
+                            bad_reason = "count"
+                    elif rx_stage == 1:
+                        if chunk == CYCLE_END_MARKER or chunk == ONESHOT_END_MARKER:
+                            if len(rx_buffer) != rx_count:
+                                bad_reason = "length"
+                            else:
+                                rx_crc = crc16(chunk, rx_crc)
+                                rx_end = chunk
+                                rx_stage = 2
+                        elif len(rx_buffer) >= rx_count:
+                            bad_reason = "length"      # no end marker where it belongs
+                        else:
+                            rx_crc = crc16(chunk, rx_crc)
+                            try:
+                                parts = list(struct.unpack('ffff', chunk))
+                            except Exception:
+                                parts = None
+                            # Non-finite or out-of-range angles are never valid.
+                            if parts is not None and all(-ANGLE_LIMIT <= v <= ANGLE_LIMIT for v in parts[:3]):
+                                rx_buffer.append(parts)
+                            else:
+                                bad_reason = "value"
+                    else:
+                        if ((chunk[0] << 8) | chunk[1]) != rx_crc:
+                            bad_reason = "crc"
+                        else:
+                            frame_done = True
+
+                if bad_reason is not None:
+                    # A frame whose header arrived still uses up its number, so
+                    # `gaps` only counts frames that never arrived at all.
+                    if rx_stage > 0:
+                        last_seq = rx_seq
+                    rx_buffer = []
+                    is_receiving = False
+                    prev_byte = b''
+                    bad_frames += 1
+                    last_bad_reason = bad_reason
+                    continue
+                if not frame_done:
+                    continue
+
+                # A complete, verified frame.
+                ok_frames += 1
+                if last_seq >= 0 and rx_seq != (last_seq + 1) & 0xFF:
+                    seq_gaps += (rx_seq - last_seq - 1) & 0xFF
+                last_seq = rx_seq
+                full_payload = rx_end
                 last_rx_ms = time.ticks_ms()
 
                 if full_payload == CYCLE_END_MARKER or full_payload == ONESHOT_END_MARKER:
@@ -569,25 +713,6 @@ try:
                     prev_byte = b''
                     identified = True   # the Pi is talking to us; stop announcing
                     powered = True      # a real frame arrived -- go drive it
-                else:
-                    try:
-                        parts = list(struct.unpack('ffff', full_payload))
-                    except Exception:
-                        parts = None
-                    # Drops non-finite and out-of-range angles, which a desynced
-                    # stream produces and which would otherwise reach the motors.
-                    if parts is not None and all(-ANGLE_LIMIT <= v <= ANGLE_LIMIT for v in parts[:3]):
-                        rx_buffer.append(parts)
-                        last_pi_ms = last_rx_ms
-                        if len(rx_buffer) > MAX_GAIT_STEPS:
-                            # Overlong frame means the stream desynced mid-payload and
-                            # the terminator is being straddled. Abandon it and rescan
-                            # rather than growing the buffer until MemoryError. Only
-                            # the staged copy is thrown away, so the leg carries on
-                            # walking the last good cycle instead of freezing.
-                            rx_buffer = []
-                            is_receiving = False
-                            prev_byte = b''
 
         # 1a. PI LINK CHECK
         # Nothing valid from the Pi for PI_TIMEOUT_MS: stop stepping a cyclic
@@ -603,6 +728,14 @@ try:
             if gait_buffer and cycle_buffer:
                 gait_buffer = []
                 uart.write("PILOST,%d\n" % LEG_ID)
+
+        # 1a-2. LINK STATS. Only when something went wrong since the last report.
+        if (bad_frames, seq_gaps) != link_reported \
+                and time.ticks_diff(time.ticks_ms(), last_link_report) >= 1000:
+            uart.write("LINK,%d,%d,%d,%d,%s\n" % (
+                LEG_ID, ok_frames, bad_frames, seq_gaps, last_bad_reason))
+            link_reported = (bad_frames, seq_gaps)
+            last_link_report = time.ticks_ms()
 
         # 1b. ANNOUNCE LEG IDENTITY until the Pi starts sending us gait frames
         if not identified and time.ticks_diff(time.ticks_ms(), last_announce) > ANNOUNCE_INTERVAL_MS:

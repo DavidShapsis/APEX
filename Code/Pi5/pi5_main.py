@@ -93,6 +93,8 @@ from webcam import USBWebcam
 from stream_server import RobodogStreamer
 from navigation import GPSReader, CompassReader, Navigator
 from imu import IMU
+import link_frame
+from hold_still import HoldStill, HOLD_AFTER_S
 from sensor_hub import SensorHub
 from pi_health import PiHealth
 from boot_display import BootDisplay
@@ -278,7 +280,7 @@ LEVEL_FAULT_S = 3.0
 # idle for HEARTBEAT_S. A Pico that hears nothing valid for 1 s (its
 # PI_TIMEOUT_MS) stops stepping a cyclic gait and holds. Must match
 # HEARTBEAT_MARKER in Pico/pico_main.py.
-HEARTBEAT_MARKER = b'\xAD\xAD'
+HEARTBEAT_MARKER = link_frame.HEARTBEAT_CMD   # marker + CRC-16, 4 bytes
 HEARTBEAT_S = 0.2
 # The heartbeat comes from the serial worker thread, but it has to mean "the
 # thing steering the robot is alive". So it is only sent while the control
@@ -287,8 +289,16 @@ HEARTBEAT_S = 0.2
 CONTROL_LOOP_STALE_S = 0.5
 # Must match FW_VERSION in Pico/pico_main.py. A leg reporting anything else
 # (or nothing -- firmware too old to report it) was missed in a reflash; it is
-# logged and flagged on the dashboard.
-EXPECTED_PICO_FW = 20261211
+# logged and flagged on the dashboard. Since 20261220 (link protocol 2: frame
+# header, CRC-16, sequence number -- see link_frame.py) it is also enforced:
+# motion frames go only to a leg that has reported exactly this version, and
+# Stand / Go refuse until every leg has. An older Pico would misread the new
+# frames, and a newer one would drop the old ones.
+# Stand still instead of marching in place after this long with nothing to do
+# (see hold_still.py). 0 or None keeps the old march-in-place behaviour.
+HOLD_STILL_AFTER_S = HOLD_AFTER_S
+
+EXPECTED_PICO_FW = 20261221
 
 # Event log for the dashboard: the last EVENT_LOG_LEN STALL / CONTACT / ABORTED
 # lines, with the time, leg and joint. Codes go into the status message.
@@ -445,9 +455,10 @@ class PiQuadrupedController(Node):
         self.init_serial_ports()
         self.end_marker = b'\xFF' * 16          # gait: Pico loops the buffer
         self.oneshot_end_marker = b'\xFE' * 16  # recovery: Pico holds the final step
-        self.home_marker = b'\xAB\xAB'          # zero one leg's encoder to HOME_POSE
-        self.relax_marker = b'\xAC\xAC'         # cut holding torque, keep encoder tracking
+        self.home_marker = link_frame.HOME_CMD          # zero one leg's encoder to HOME_POSE
+        self.relax_marker = link_frame.RELAX_CMD         # cut holding torque, keep encoder tracking
         self.heartbeat_marker = HEARTBEAT_MARKER  # "the Pi is alive" (see HEARTBEAT_S)
+        self.tx_seq = link_frame.SeqCounter()     # frame sequence number, per serial port
 
         # --- Sub-Engine Initializations (Standardized to Centimeters) ---
         self.ik_engine = InverseKinematics({'a': 9.65, 'b': 26.84, 'c': 24.37})
@@ -488,6 +499,9 @@ class PiQuadrupedController(Node):
         self.leg_fw = {}
         self.leg_track_err = {}
         self._fw_warned = {}
+        # Link protocol 2 health, per leg: (ok frames, bad frames, sequence gaps,
+        # reason of the last bad frame), as last reported by that Pico's LINK line.
+        self.link_stats = {}
         # monotonic time each UART last delivered a complete line, by port name.
         self.port_last_heard = {}
         # [valid, roll*10, pitch*10] from the IMU, refreshed by the control loop
@@ -908,6 +922,13 @@ class PiQuadrupedController(Node):
         if not all(self.homed.values()):
             self.get_logger().error("Refusing to stand: not every leg is homed yet.")
             return False
+        not_ready = self._legs_not_ready()
+        if not_ready:
+            self.get_logger().error(
+                f"Refusing to stand: {', '.join(not_ready)} has not reported Pico firmware "
+                f"{EXPECTED_PICO_FW} (link protocol 2). Flash every Pico with the matching "
+                "firmware, or wait a second if the robot was only just powered.")
+            return False
         if self.reid_started is not None:
             self.get_logger().error("Refusing to stand: legs are being re-identified.")
             return False
@@ -1019,6 +1040,12 @@ class PiQuadrupedController(Node):
                 return True
         if not (self.standing and all(self.homed.values())):
             self.get_logger().error("Refusing to walk: home every leg and Stand first.")
+            return False
+        not_ready = self._legs_not_ready()
+        if not_ready:
+            self.get_logger().error(
+                f"Refusing to walk: {', '.join(not_ready)} has not reported Pico firmware "
+                f"{EXPECTED_PICO_FW}.")
             return False
         if self.reid_started is not None:
             self.get_logger().error("Refusing to walk: legs are being re-identified.")
@@ -1708,7 +1735,8 @@ class PiQuadrupedController(Node):
                 # Homed legs only: an un-homed leg's angles are measured from an
                 # unknown zero, so the stand pose would send it somewhere random.
                 other_targets = [(leg_id, s) for leg_id, s in self.active_legs()
-                                  if s is not trigger_serial and self.homed.get(leg_id, False)]
+                                  if s is not trigger_serial and self.homed.get(leg_id, False)
+                                  and self._link_ready(leg_id)]
                 for leg_id in LEG_ORDER:
                     self.moved_since_home[leg_id] = True
             neutral_hold = [list(self.stand_pose) + [0.0]] * 2
@@ -1724,6 +1752,52 @@ class PiQuadrupedController(Node):
 
         except Exception as e:
             self.get_logger().error(f"Error in recovery parsing: {e}")
+
+    def _link_ready(self, leg_id):
+        """True once this leg's Pico has reported the firmware this Pi speaks.
+        Unknown counts as not ready: a frame sent to a board running the other
+        link protocol would be misread, not just ignored."""
+        return self.leg_fw.get(leg_id) == EXPECTED_PICO_FW
+
+    def _serial_link_ready(self, s):
+        for leg_id, port in list(self.port_by_leg.items()):
+            if port is s:
+                return self._link_ready(leg_id)
+        return False
+
+    def _legs_not_ready(self):
+        """Names of identified legs whose Pico has not confirmed the expected
+        firmware (wrong version, or no POS line heard yet)."""
+        return [LEG_NAMES[l] for l in LEG_ORDER if not self._link_ready(l)]
+
+    def record_link_stats(self, line):
+        """Handles 'LINK,<leg>,<ok>,<bad>,<gaps>,<reason>' from a Pico, sent when
+        it rejects a frame (bad CRC, wrong length...) or sees a sequence gap.
+        True if the line was consumed."""
+        if not line.startswith("LINK,"):
+            return False
+        parts = line.split(',')
+        try:
+            leg_id = int(parts[1])
+            ok, bad, gaps = int(parts[2]), int(parts[3]), int(parts[4])
+            reason = parts[5].strip() if len(parts) > 5 else '?'
+        except (IndexError, ValueError):
+            return True
+        if leg_id not in LEG_NAMES:
+            return True
+        with self.serial_lock:
+            prev = self.link_stats.get(leg_id, (0, 0, 0, '-'))
+            self.link_stats[leg_id] = (ok, bad, gaps, reason)
+        if bad > prev[1]:
+            self.get_logger().warn(
+                f"{LEG_NAMES[leg_id]}: {bad - prev[1]} corrupted frame(s) rejected "
+                f"(last reason: {reason}; {bad} bad of {ok + bad} total). The leg kept "
+                "its previous gait. Check the UART wiring, ground and cable length.")
+        if gaps > prev[2]:
+            self.get_logger().warn(
+                f"{LEG_NAMES[leg_id]}: {gaps - prev[2]} whole frame(s) never arrived "
+                f"(sequence gap, {gaps} total).")
+        return True
 
     def _drain(self, targets, deactivated=()):
         """Block until every byte just written has actually left the UART.
@@ -1799,22 +1873,27 @@ class PiQuadrupedController(Node):
                 for leg_id, s in other_targets:
                     try:
                         s.reset_output_buffer()
+                        fb = link_frame.FrameBuilder(self.tx_seq.take(s.port), len(neutral_hold))
                         s.write(b'\xAA\xAA')
+                        s.write(fb.header())
                         for step in neutral_hold:
-                            packed_data = struct.pack('ffff', float(step[0]), float(step[1]), float(step[2]), float(step[3]))
-                            s.write(packed_data)
+                            s.write(fb.add(link_frame.pack_step(step)))
                         s.write(self.oneshot_end_marker)
+                        s.write(fb.trailer(self.oneshot_end_marker))
                     except Exception as e:
                         print(f"Neutral recovery move failed on {LEG_NAMES.get(leg_id, leg_id)}: {e}")
 
                 try:
                     trigger_serial.reset_output_buffer()
+                    fb = link_frame.FrameBuilder(self.tx_seq.take(trigger_serial.port),
+                                                 len(recovery_gait))
                     trigger_serial.write(b'\xAA\xAA')
+                    trigger_serial.write(fb.header())
                     for step in recovery_gait:
-                        packed_data = struct.pack('ffff', float(step[0]), float(step[1]), float(step[2]), float(step[3]))
-                        trigger_serial.write(packed_data)
+                        trigger_serial.write(fb.add(link_frame.pack_step(step)))
                         time.sleep(0.01)
                     trigger_serial.write(self.oneshot_end_marker)
+                    trigger_serial.write(fb.trailer(self.oneshot_end_marker))
                 except Exception as e:
                     print(f"Serial transmission crash during recovery: {e}")
 
@@ -1876,6 +1955,9 @@ class PiQuadrupedController(Node):
                 # parked and the reset one must be left strictly alone.
                 deactivated |= {leg_id for leg_id, _ in targets
                                 if not self.homed.get(leg_id, False)}
+                # ...nor to one that has not confirmed it speaks link protocol 2.
+                deactivated |= {leg_id for leg_id, _ in targets
+                                if not self._link_ready(leg_id)}
             if not targets:
                 local_gait = None
                 continue
@@ -1886,14 +1968,18 @@ class PiQuadrupedController(Node):
             # empty frame that would reset its buffer. Debug/testing only; the
             # per-tick loop below still runs and computes every leg's step
             # exactly as if nothing were deactivated.
+            builders = {}       # leg id -> FrameBuilder for the frame being sent
             for leg_id, s in targets:
                 if leg_id in deactivated:
                     continue
                 try:
                     s.reset_output_buffer()
+                    fb = link_frame.FrameBuilder(self.tx_seq.take(s.port), num_steps)
                     s.write(b'\xAA\xAA')
+                    s.write(fb.header())
+                    builders[leg_id] = fb
                 except Exception:
-                    pass
+                    builders.pop(leg_id, None)
 
             is_multi_leg_format = isinstance(local_gait[0][0], (list, tuple))
 
@@ -1921,10 +2007,11 @@ class PiQuadrupedController(Node):
                         step = local_gait[step_idx]
 
                     packed_data = struct.pack('ffff', float(step[0]), float(step[1]), float(step[2]), float(step[3]))
-                    if leg_id in deactivated:
+                    fb = builders.get(leg_id)
+                    if leg_id in deactivated or fb is None:
                         continue
                     try:
-                        s.write(packed_data)
+                        s.write(fb.add(packed_data))
                     except Exception as e:
                         print(f"Serial write error on {LEG_NAMES.get(leg_id, leg_id)}: {e}")
 
@@ -1932,10 +2019,12 @@ class PiQuadrupedController(Node):
 
             marker = self.end_marker if cycle_this_gait else self.oneshot_end_marker
             for leg_id, s in targets:
-                if leg_id in deactivated:
+                fb = builders.get(leg_id)
+                if leg_id in deactivated or fb is None:
                     continue
                 try:
                     s.write(marker)
+                    s.write(fb.trailer(marker))
                 except Exception:
                     pass
 
@@ -2232,6 +2321,7 @@ def main():
     # Wall time of the last gait frame handed to the worker -- see
     # MIN_GAIT_RESEND_S. 0.0 lets the first update go out immediately.
     last_gait_send = 0.0
+    hold_gov = HoldStill(hold_after_s=HOLD_STILL_AFTER_S) if HOLD_STILL_AFTER_S else None
 
     # IMU levelling integrator state -- see the LEVEL_* constants.
     level_roll = 0.0
@@ -2571,6 +2661,27 @@ def main():
                     controller.cmd_stride_scale = stride_scale
                     controller.cmd_swing_height = swing_height
 
+                # Nothing to do for a few seconds: stand on all four feet instead
+                # of marching in place, and walk again when the command returns.
+                # Only ever undoes a hold it made itself (hold_still.py).
+                if hold_gov is not None:
+                    with controller.serial_lock:
+                        gov_standing = controller.standing
+                        gov_pending = controller.walk_pending is not None
+                        gov_walking = controller.walking_enabled
+                    act = hold_gov.update(current_time, chosen_direction, stride_scale,
+                                          gov_walking, gov_standing, gov_pending)
+                    if act == "settle":
+                        ok = controller.request_stand()
+                        hold_gov.settled(ok, current_time)
+                        if ok:
+                            print("[HOLD] Nothing to do: standing still.")
+                    elif act == "resume":
+                        ok = controller.engage_walking()
+                        hold_gov.resumed(ok, current_time)
+                        if ok:
+                            print("[HOLD] Moving again: walking resumed.")
+
                 dir_delta = abs(chosen_direction - snap_last_dir) > 5
                 # Compared on the accumulated CORRECTION, not the raw tilt: a
                 # new frame is only worth sending when what the legs are being
@@ -2668,6 +2779,8 @@ def main():
                     if controller.record_pack_voltage(line):
                         continue
                     if controller.record_leg_pose(line):
+                        continue
+                    if controller.record_link_stats(line):
                         continue
                     if controller.handle_pi_link_lost(line):
                         continue
@@ -2771,7 +2884,8 @@ def main():
                         # boot-time snapshot, so the panel matches the dashboard.
                         disp.summary(health={k.upper(): v for k, v
                                              in controller.subsystem_health.items()},
-                                     extra=("STOPPED" if not controller.walking_enabled
+                                     extra=(("HOLDING" if hold_gov is not None and hold_gov.held
+                                             else "STOPPED") if not controller.walking_enabled
                                             else "WALKING"))
                         last_oled_refresh = current_time
 
@@ -2809,4 +2923,4 @@ def main():
         rclpy.shutdown()
 
 if __name__ == '__main__':
-    main()
+    main()

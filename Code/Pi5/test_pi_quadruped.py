@@ -1,6 +1,7 @@
 import sys
 import time
 import unittest
+import link_frame
 from unittest.mock import MagicMock, patch
 
 # --- 1. Universal Hardware Mocks ---
@@ -168,12 +169,12 @@ class TestPi5QuadrupedSoftware(unittest.TestCase):
             controller.standing = True
             controller.request_home_leg(0)
             time.sleep(0.1)
-            self.assertNotIn((b'\xAB\xAB',), [c.args for c in port.write.call_args_list],
+            self.assertNotIn((link_frame.HOME_CMD,), [c.args for c in port.write.call_args_list],
                              "Home must be refused while the robot is standing.")
             controller.standing = False
             controller.request_home_leg(0)
             time.sleep(0.1)
-            port.write.assert_any_call(b'\xAB\xAB')
+            port.write.assert_any_call(link_frame.HOME_CMD)
         finally:
             controller.close_hardware()
 
@@ -185,8 +186,10 @@ class TestPi5QuadrupedSoftware(unittest.TestCase):
         mock_serial.return_value = MagicMock()
         controller = PiQuadrupedController()
         try:
+            from pi5_main import EXPECTED_PICO_FW
             for leg in controller.homed:
                 controller.homed[leg] = True
+                controller.leg_fw[leg] = EXPECTED_PICO_FW   # Go needs every leg's firmware confirmed
             controller.standing = True
             controller.cmd_direction = 0
             controller.cmd_stride_scale = 0.0          # e.g. avoidance BLOCKED
@@ -274,7 +277,7 @@ class TestPi5QuadrupedSoftware(unittest.TestCase):
             controller.homing_status_pub.publish = lambda m: captured.setdefault('d', list(m.data))
             controller.publish_homing_status()
             d = captured['d']
-            self.assertEqual(len(d), 186)        # + manual hold, re-identify, client age
+            self.assertEqual(len(d), 195)        # + manual hold, re-identify, client age
             self.assertEqual(d[97:102], [427, 110, 410, 615, 0x50000])
             self.assertEqual(d[102], 20)
         finally:
@@ -323,4 +326,4 @@ class TestPi5QuadrupedSoftware(unittest.TestCase):
 
 if __name__ == '__main__':
     print("Executing standalone headless validation suite...")
-    unittest.main()
+    unittest.main()

@@ -32,7 +32,7 @@ The two-minute version. Full detail is one click away on each line.
 - **[FEA has no knee-stall load case](#todo-fea-knee-stall)** — the spec is written; it needs running in Workbench.
 - **[IK clamps unreachable targets silently](#ik-clamps-unreachable-targets-silently)** — a bad command doesn't error, it just quietly clips.
 - **[Obstacle avoidance has never run on real hardware](#obstacle-avoidance-built-and-simulated-never-run-on-hardware)** — simulated and unit-tested only; tune thresholds on the bench first.
-- **[Compass hard/soft-iron calibration still isn't done](#compass-declination-tilt-now-handled-hard-soft-iron-calibration-still-not)** — declination and tilt compensation are in, calibration against local magnetic interference is not.
+- **[Compass hard/soft-iron calibration is built, never run on the real compass](#compass-declination-tilt-now-handled-hard-soft-iron-calibration-still-not)** — `compass_cal.py` (new, 2026-12-20) fits and saves the correction and can work out the axes of a board standing on its edge. Tested on simulated data only. The heading sign and the mounting-axis assumption are unverified, see that section.
 - **[Current-sensing hardware assumptions are unconfirmed](#current-sensing-banner)** — the joint-to-ADC-channel map (now taken from the PCB netlist, but check the harness matches), MCP3208 VREF = 3.3 V, and whether the driver boards carry their own 10 kΩ on `IS`.
 - **[Idea, not built: one generic preloaded UF2 for all 4 Picos](#planned-ship-one-generic-uf2-with-the-pico-files-preloaded)** — flash MicroPython and the default `.py` files in a single step; still editable in Thonny afterward.
 - **[Swing clearance is 4.76 cm, not the nominal 5.0](#swing-clearance-is-4-76-cm-not-the-nominal-5-0)** — small margin, worth knowing before assuming ground clearance.
@@ -90,7 +90,7 @@ The two-minute version. Full detail is one click away on each line.
   - [RESOLVED — IMU stabilization is now differential, not a common offset](#resolved-imu-stabilization-is-now-differential-not-a-common-offset)
   - [RESOLVED — power monitor is an INA226 on the 5 V rail](#low-voltage-alarm-threshold-may-be-unreachable-check-which-rail-the-ina219-is-on)
   - [RESOLVED — an out-of-range target left the motor at its last duty](#resolved-an-out-of-range-target-left-the-motor-at-its-last-duty)
-  - [Compass: declination + tilt now handled; hard/soft-iron calibration still not](#compass-declination-tilt-now-handled-hard-soft-iron-calibration-still-not)
+  - [Compass: declination, tilt and hard/soft-iron calibration (calibration built, not run on hardware)](#compass-declination-tilt-now-handled-hard-soft-iron-calibration-still-not)
   - [RESOLVED — autonomous nav no longer drives on a dead sensor](#resolved-autonomous-nav-no-longer-drives-on-a-dead-sensor)
   - [RESOLVED — a camera that fails to open no longer reads as healthy](#resolved-a-camera-that-fails-to-open-no-longer-reads-as-healthy)
   - [RESOLVED — `port_by_leg` mutated without the serial lock](#resolved-port-by-leg-mutated-without-the-serial-lock)
@@ -1544,17 +1544,27 @@ With the 26-step gait of 2026-11-29 a spin is ~12.3 deg/cycle, ~5.3 deg/s, a 90�
 turn in ~17 s, joint rate ≤ 61%.)
 
 **Still open / notes:**
-- *There is still no zero-velocity "keep standing, hold heading" travel state.*
-  `chosen_direction = 0` means walk forward. STOP de-powers; a large obstacle,
-  or a completed mission, makes the loop march in place (stride 0) — feet lift,
-  body holds, no ground covered. That covers mission end (now RESOLVED, below),
-  but it is not a true "stand still and hold this heading" state.
-- *A "spin in place" drifts.* The phased crawl means only 3 feet are planted at
-  any instant, so each single-leg lift during a spin leaves a few mm of
-  un-cancelled translation — measured 3–8 cm of drift over a 53° spin, and
-  slightly asymmetric left vs right (the front-leg mirror). Nav recomputes the
-  bearing from GPS every cycle so it self-corrects; a true zero-drift spin would
-  need the arc centered on the support-triangle centroid, not the body center.
+- *RESOLVED 2026-12-20 (not yet run on hardware): the "stand still and hold heading" state.*
+  `hold_still.py` (`HoldStill`) watches the travel command. When it has been a hold
+  (|direction| < 5 and stride < 0.05) for 3.0 s while walking, the control loop calls
+  `request_stand()`: the robot settles to the stand pose and stands there, planted,
+  with no levelling. Walking resumes through `engage_walking()` after 0.4 s of motion
+  command (2 s retry after a refusal). A Stop, Go, recovery or reset clears the hold, so
+  a Stop during a hold is never undone. The robot still marches in place for the first
+  3 s of a hold, so a short pause does not make it stop and start. The OLED shows
+  `HOLDING`; the event log shows `HOLD: standing still` and `HOLD: walking again`.
+  `system_sim.py hold-still` (6 checks) and `test_hold_still.py` (9 tests) cover it.
+  Tunable: `HOLD_AFTER_S` in `hold_still.py`.
+- *RESOLVED (as a non-problem in the model) 2026-12-20: "a spin in place drifts".* The old
+  figure of 3-8 cm was the +/-4.9 cm body sway seen at one fixed cycle phase, which
+  rotates with the body, plus a one-off lean at walk start. It is not drift. On the
+  kinematic sim the planted-foot slip during a spin is 0.01 cm and the cycle-averaged
+  body position moves 0.03 cm over 4 cycles and 50 degrees of spin (flat out to 167
+  degrees). The sway profile has an exactly zero mean, so the "arc about the support
+  centroid" idea would change nothing, and no code was changed. With sway disabled the
+  sim gives exactly 0 drift. `test_spin_drift.py` documents this. **What is not known:**
+  real ground slip and the real foot slip, which the sim cannot show. Measure it on the
+  robot: spin 360 degrees on a marked floor and note the start-to-end offset.
 - *`direction_angle` in `GaitPath` is now dead* for production (still used by
   `gait_testing3.py`). Left in place; `build_gait` no longer calls `GaitPath`
   for the gait itself, only `swing_steps()` uses it (for the lift schedule).
@@ -1714,7 +1724,7 @@ low-likelihood — `pico_main` range-checks every payload before it reaches the
 buffer — but it is now a safe failure rather than a latched one.
 
 <a id="compass-declination-tilt-now-handled-hard-soft-iron-calibration-still-not"></a>
-### Compass: declination + tilt now handled; hard/soft-iron calibration still not
+### Compass: declination, tilt and hard/soft-iron calibration (calibration built, not run on hardware)
 
 Fixed:
 
@@ -1737,15 +1747,45 @@ Fixed:
   of driving on a stale bearing, and drops the `compass` health bit live so the
   dashboard shows the amber "compass offline" banner.
 
-Still open (descoped on purpose):
+Built 2026-12-20, simulated only, NOT run on the real compass:
 
-- **No hard/soft-iron calibration.** Raw `atan2` on a frame full of servo
-  magnets and battery current carries a large *heading-dependent* offset that
-  declination cannot remove. Needs a "spin 360° and collect min/max" routine
-  writing a cal file. Until then, absolute heading accuracy is poor; the closed
-  nav loop still converges because `calculate_nav` re-derives the bearing from
-  the live GPS every pass and `ARRIVE_RADIUS_M` is 4 m.
-- **Axis / sign not bench-verified.** The tilt-comp math assumes x-forward,
+- **`Code/Pi5/compass_cal.py` + a small patch in `navigation.py`.** Run
+  `python3 compass_cal.py` on the Pi with `pi5_main` stopped, turn the robot
+  slowly clockwise for 30 s. It fits an ellipse (hard-iron offset + soft-iron
+  squash), refuses to save if the circle was not covered (under 11 of 12 sectors)
+  and writes `compass_cal.json` next to the script. `CompassReader` loads it
+  automatically and applies it before tilt compensation. Missing or damaged file
+  means raw readings, never a crash. `--live` prints the heading for an N/E/S/W
+  check against a phone compass. `--show` and `--clear` manage the file.
+  On simulated data the worst heading error went from about 47 deg to about 1 deg.
+  Only x and y are corrected in the default 2d mode. The z offset cannot be found
+  from a flat spin and stays 0, so tilt compensation is slightly less exact.
+  `--mode 3d` (tilt the robot while turning) fits z too and refuses if it was not
+  tilted enough.
+- **Board standing on its edge (`--auto-mount`).** The GPS module is on a vertical
+  pole with the board parallel to the pole. **This is a logical ASSUMPTION built
+  into the code, not something measured:** the chip's own z axis is assumed to be
+  horizontal (never the vertical one). From that the script finds the vertical
+  axis as the one that stays constant during the flat clockwise spin, takes
+  "forward" from a 5 s hold with the nose at MAGNETIC north, takes left versus
+  right from the clockwise turn, and the last sign from the right-hand rule.
+  It stores frame `frd` (x forward, y right, z down) in the cal file and heading
+  is then `atan2(-y, x)`. Plain calibrations keep the old `atan2(y, x)`. A flat
+  board is refused. In simulation it found the right mapping for all 16
+  orientations with z horizontal.
+  **TODO: once the real mounting is known and verified with `--live`, hardcode
+  the axes (and the frame) instead of relying on the detection step.**
+  Known blind spot: if the robot is turned counter-clockwise by mistake during
+  the auto-mount spin, it silently saves a mapping with left and right swapped.
+  Only the `--live` check (heading must RISE when turning clockwise, about 0 at
+  magnetic north) catches that.
+- **Not yet done:** run it on the real robot. The 3d mode and the z offset have
+  only been tried on simulated data. (`apex_diag.py`'s spin check text was updated
+  to point at `compass_cal.py`.)
+
+Still open:
+
+- **Axis / sign not bench-verified (also applies to the new calibration).** The tilt-comp math assumes x-forward,
   y-right (or the pre-existing frame the old `atan2(y, x)` implied), z-down, with
   the BNO085 roll/pitch signs matching. If a bench heading check ever shows the
   robot turning *away* from a waypoint, the heading runs the wrong way and the
@@ -1857,8 +1897,13 @@ for z = 55 cm and the foot lands at 52.11 with no exception and no flag, so the
 caller cannot tell the difference between "done" and "as close as I could get".
 
 Harmless for the current gait (it uses z = 31–38.5 cm, well inside the 2.47–51.21 cm
-annulus) but it will hide mistakes in any future terrain or body-shift work. A
-`reachable` flag on the result would fix it; not added because nothing reads it yet.
+annulus) but it will hide mistakes in any future terrain or body-shift work.
+
+**Added 2026-12-20:** `IKSolution.reachable` is False when the target is inside the
+abductor reach (`r_xz < a`) or when the shoulder-to-foot distance had to be clamped into
+the `|b-c|..b+c` annulus (tolerance 1e-6). The angles are unchanged by the flag, and
+nothing in the walking code reads it yet, so behavior is identical. `test_ik_reachable.py`
+(9 tests) covers it, and the `quadruped_sim.py --report` output is byte-identical.
 
 <a id="resolved-a-blocked-leg-sat-at-100-pwm-indefinitely-needs-a-pico-reflash"></a>
 ### RESOLVED — a blocked leg sat at 100% PWM indefinitely (needs a Pico reflash)
@@ -2346,22 +2391,61 @@ From the second review pass (2026-08-29), all re-verified by running:
 
 ---
 
+<a id="bench-scripts-and-tests-2026-12-20"></a>
+## Bench scripts and tests added 2026-12-20 (none run on hardware yet)
+
+| File | What it does |
+|---|---|
+| `Pi5/bench_imu_signs.py` | Tilt the board by hand; it prints `OK`, `FLIP THIS SIGN` (with the exact `attitude_height_offsets` line to change), `SWAPPED`, `SMALL` or `MIXED` for roll and pitch. `--fake` rehearses it with no hardware. |
+| `Pi5/bench_turn_check.py` | Offline sheet of the expected foot motion for jogging each joint +10 degrees from the stand pose, plus the planted-foot slide for a clockwise spin. Use it to check the `reverse` flags by watching the real foot, because the flags change both motor polarity and encoder sign, so the jog test in `single_leg_test.py` passes either way. |
+| `Pico/touchdown_amps_from_log.py` | PC side. Feed it two logs of `I swing=N roll= pitch= knee=` lines (foot free in the air, then pressed on the floor); it proposes a paste-ready `TOUCHDOWN_AMPS = {...}` line. It refuses a threshold above 0.7 x 9.2 A or a weak separation. |
+| `Pi5/test_compass_cal.py` | 23 tests of the compass calibration on synthetic data (fits, files, mount detection over all 16 edge mountings, refusals). |
+| `Pi5/test_link_frame.py`, `test_hold_still.py`, `test_spin_drift.py`, `test_ik_reachable.py`, `test_bench_scripts.py`, `Pico/test_touchdown_amps.py` | Unit tests for the items above. |
+
+The stale `test_pi_quadruped.py::test_event_log_and_extras` check (`len(d) == 186`, real
+value 195) failed on the original code too; it now expects 195 and all 8 tests pass.
+Also, `system_sim.py` now
+injects a `leg_config` module, because `pico_main.py` reads its settings from it and the
+simulator could not set `LEG_ID` without it.
+
+---
+
 <a id="protocol-gaps-accepted-for-now"></a>
 ## Protocol gaps (accepted for now)
 
-The Pi→Pico link has **no length field, no checksum, no sequence number, and no
-ACK**. A corrupted frame produces wrong motion silently, and the Pi has no way to
-know a leg is desynced.
+**Protocol 2 (2026-12-20, not yet run on hardware).** A gait frame is now
+`AA AA | seq | count | steps (16 B each) | end marker (FF*16 cycle, FE*16 one-shot) | crc16`,
+with CRC-16/CCITT-FALSE (poly 0x1021, init 0xFFFF; check value for "123456789" is 0x29B1)
+over seq, count, steps and the end marker. The Pico drops a bad frame whole, counts
+ok/bad/gaps, and reports `LINK,<id>,<ok>,<bad>,<gaps>,<reason>` at most once a second
+when the bad or gap count changes. `link_frame.py` (Pi) builds the frames and
+`pico_main.py` parses them; a boot self-check on the Pico verifies its CRC table.
+`FW_VERSION` and `EXPECTED_PICO_FW` were 20261220 for this change (now 20261221, see below), and the Pi refuses Stand and Go
+until every leg reports that version. **The Pi and all 4 Picos must be reflashed
+together**: a mixed set will not move.
 
-Current mitigations, all added rather than the protocol being redesigned:
+**Commands are checked too (firmware 20261221).** HOME (`AB AB`), STOP (`AC AC`) and the
+heartbeat (`AD AD`) are now 4 bytes: the marker followed by the CRC-16 of that marker.
+The Pico acts only when both CRC bytes match, and drops them if they never arrive
+(`RX_FRAME_TIMEOUT_MS`). So line noise can no longer fake a HOME (which re-zeroes the
+encoders) or a STOP. `link_frame.HOME_CMD / RELAX_CMD / HEARTBEAT_CMD` hold the bytes.
+The fw version is therefore 20261221 (Pi, `single_leg_test.py` and all 4 Picos).
+`system_sim.py command-noise` sends damaged Stop and Home bytes to an idle link: nothing
+changes, and a real Stop still works. A corrupted Stop or Home is simply ignored, so the
+dashboard button may need pressing again. There is still no ACK.
+
+Evidence (simulation only): `system_sim.py link-corruption` (byte flips 1e-3, drops
+3e-4 per byte, 16 s of walking) gives PASS with 0 corrupted gaits reaching a motor loop
+(per leg the Pico accepted 7-8 frames and rejected 2-3). The same noise against the old
+protocol FAILED (6 corrupted gaits ran). Flags: `--flip-p`, `--drop-p`. Tests:
+`test_link_frame.py` (10, including every single-bit flip and the CRC parity with the
+Pico copy). Walking quality is unchanged (tracking error rms within 0.02 deg).
+
+Mitigations that were already there and still apply:
 - byte-at-a-time start-marker scanning, so odd-byte misalignment recovers
 - per-payload range validation, so non-finite/garbage angles are dropped
-- `MAX_GAIT_STEPS` cap, so a straddled terminator can't grow the buffer to MemoryError
+- `MAX_GAIT_STEPS` cap (now 48), so a straddled terminator can't grow the buffer
 - `RX_FRAME_TIMEOUT_MS` (250 ms): a frame that stops arriving part-way is dropped and
   the parser goes back to scanning, so Stop and Home are heard again
 - the Pi always finishes and drains a frame, even when a recovery is staged mid-frame
 - the heartbeat: a Pico that hears nothing valid for 1 s stops a cyclic gait
-
-A frame truncated **mid-payload** can still desync the parser for up to a few frames
-before the cap forces a rescan. The Pi no longer truncates its own frames, so this
-should not arise in normal operation.

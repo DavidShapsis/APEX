@@ -5,6 +5,11 @@ import time
 import serial
 from smbus2 import SMBus
 
+try:
+    from compass_cal import DEFAULT_PATH as _CAL_DEFAULT, load_calibration
+except ImportError:          # compass_cal.py missing: run on raw readings
+    _CAL_DEFAULT, load_calibration = None, None
+
 class GPSReader:
     def __init__(self, uart_path, baudrate=115200):
         """
@@ -123,7 +128,8 @@ class CompassReader:
     _ADDR_P = 0x2C          # QMC5883P
     _P_CHIP_ID = 0x80       # QMC5883P register 0x00
 
-    def __init__(self, sda_pin, scl_pin, explicit_bus_id=None, declination_deg=0.0):
+    def __init__(self, sda_pin, scl_pin, explicit_bus_id=None, declination_deg=0.0,
+                 cal_path="auto"):
         """
         Determines Bus ID with explicit override support for custom Linux I2C buses.
 
@@ -132,7 +138,17 @@ class CompassReader:
         coordinates copied from Google Maps) are true north. get_heading() adds
         this so everything downstream is in true north. See MAGNETIC_DECLINATION_DEG
         in pi5_main.
+
+        cal_path: hard/soft-iron calibration file written by compass_cal.py.
+        "auto" loads compass_cal.json next to this file if it exists (raw
+        readings if not); None never applies one (compass_cal.py itself needs
+        the raw counts).
         """
+        self.cal = None
+        if cal_path == "auto":
+            cal_path = _CAL_DEFAULT
+        if cal_path is not None and load_calibration is not None:
+            self.cal = load_calibration(cal_path)
         if explicit_bus_id is not None:
             self.bus_id = explicit_bus_id
         else:
@@ -200,6 +216,10 @@ class CompassReader:
         if (x, y, z) in ((0, 0, 0), (-1, -1, -1)):
             # all 0x0000 or all 0xFFFF -> chip not really answering
             return None
+        if self.cal is not None:
+            # Remove hard-iron offset and soft-iron squash (and apply any axis
+            # remap) BEFORE tilt compensation, which assumes a clean field.
+            x, y, z = self.cal.apply(x, y, z)
 
         # Tilt compensation, Honeywell AN3192 form. De-rotates the field into
         # the horizontal plane before the atan2. At roll = pitch = 0 this
@@ -210,7 +230,10 @@ class CompassReader:
         cp, sp = math.cos(pitch), math.sin(pitch)
         xh = x * cp + y * sr * sp + z * cr * sp
         yh = y * cr - z * sr
-        heading = math.degrees(math.atan2(yh, xh))
+        # Calibrations made with --auto-mount are in x forward / y right / z down,
+        # where heading is atan2(-y, x). Plain ones keep the original atan2(y, x).
+        sgn = -1.0 if (self.cal is not None and self.cal.frame == "frd") else 1.0
+        heading = math.degrees(math.atan2(sgn * yh, xh))
         return (heading + self.declination_deg + 360.0) % 360.0
 
     def _read_xyz(self):

@@ -404,19 +404,25 @@ class IKSolution:
     drop-in replacement for the old `return self`.
     """
 
-    __slots__ = ('roll', 'pitch', 'knee')
+    __slots__ = ('roll', 'pitch', 'knee', 'reachable')
 
-    def __init__(self, roll, pitch, knee):
+    def __init__(self, roll, pitch, knee, reachable=True):
         self.roll = roll
         self.pitch = pitch
         self.knee = knee
+        # False when the target was outside what the leg can reach and the solve
+        # clamped it: the angles are then for a DIFFERENT point than the one
+        # asked for (see InverseKinematics.calculate). Nothing reads this yet;
+        # a caller that cares (stand, ramp, recovery) can refuse or log.
+        self.reachable = reachable
 
     def as_tuple(self):
         return (self.roll, self.pitch, self.knee)
 
     def __repr__(self):
+        tail = "" if self.reachable else ", reachable=False"
         return (f"IKSolution(roll={self.roll:.3f}, pitch={self.pitch:.3f}, "
-                f"knee={self.knee:.3f})")
+                f"knee={self.knee:.3f}{tail})")
 
 
 class InverseKinematics:
@@ -442,13 +448,19 @@ class InverseKinematics:
 
         Returns an IKSolution. Every intermediate is a local, so concurrent
         solves on the same engine cannot interfere -- see IKSolution.
+
+        A target the leg cannot reach is clamped to the nearest point it can,
+        silently, as before; the result then has reachable == False.
         """
         a, b, c = self.SEGMENT_LENGTHS['a'], self.SEGMENT_LENGTHS['b'], self.SEGMENT_LENGTHS['c']
+
+        reachable = True
 
         # 1. Roll calculation in the X-Z plane
         r_xz = math.sqrt(x**2 + z**2)
         if r_xz < a:
             r_xz = a
+            reachable = False        # inside the abductor's own reach
 
         phi1 = math.atan2(x, z)
         phi2 = math.acos(self._clip(a / r_xz))
@@ -463,7 +475,10 @@ class InverseKinematics:
         # extended). A no-op anywhere in the normal workspace, but it stops
         # d == 0 dividing by zero below -- which any target inside the abductor
         # length reaches, and which the recovery path can interpolate through.
-        d = max(abs(b - c), min(b + c, d))
+        d_clamped = max(abs(b - c), min(b + c, d))
+        if abs(d_clamped - d) > 1e-6:
+            reachable = False        # fully folded or fully extended and still short
+        d = d_clamped
         d_sq = d * d
 
         cos_knee = (b**2 + c**2 - d_sq) / (2 * b * c)
@@ -474,7 +489,7 @@ class InverseKinematics:
         alpha = math.atan2(y, z_rel)
 
         pitch = math.degrees(alpha + beta)
-        return IKSolution(roll, pitch, knee)
+        return IKSolution(roll, pitch, knee, reachable)
 
     def calculate_fk(self, hip_roll_deg, hip_pitch_deg, knee_deg):
         """Calculates X, Y, Z position from joint angles matching the standardized frame."""

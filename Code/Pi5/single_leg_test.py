@@ -28,6 +28,7 @@ import time
 
 import cv2
 import serial
+import link_frame
 from flask import Flask, Response, request, jsonify
 
 from inverse_kinematics.ik_and_gait import (
@@ -62,7 +63,7 @@ DEFAULT_HEIGHT2    = 0.0     # stance push (cm)
 
 # Must match Pico/pico_main.py: STEP_TICK_MS (90) and FW_VERSION.
 STEP_TICK_S        = 0.090
-EXPECTED_PICO_FW   = 20261211
+EXPECTED_PICO_FW   = 20261221      # link protocol 2 (see link_frame.py)
 # The Pico refuses frames longer than this many entries.
 PICO_MAX_FRAMES    = 48
 
@@ -214,6 +215,7 @@ class SingleLegController:
         self.end_marker         = b'\xFF' * 16   # gait: Pico loops the buffer
         self.oneshot_end_marker = b'\xFE' * 16   # ramps, recovery: Pico holds the final step
         self.serial_lock  = threading.Lock()
+        self.tx_seq       = link_frame.SeqCounter()
         self.gait_queue   = None        # (frame, cycle) pending for the worker
         self.recovery_job = None        # pending recovery frame
         self.is_running   = True
@@ -363,7 +365,7 @@ class SingleLegController:
             self.err_count = 0
             self.peak = [0.0, 0.0, 0.0]
             self.jog_ok = {j: None for j in JOINTS}
-            self.command_queue.append(b'\xAB\xAB')
+            self.command_queue.append(link_frame.HOME_CMD)
         return "HOME sent -- waiting for the Pico's HOMED"
 
     def _schedule(self, ramp):
@@ -461,7 +463,7 @@ class SingleLegController:
             self.powered_cmd = False
             self.jog_watch = None
             self.err_count = 0
-            self.command_queue.append(b'\xAC\xAC')
+            self.command_queue.append(link_frame.RELAX_CMD)
         return "RELAX sent -- motor drive off, homing kept"
 
     def reset_peaks(self):
@@ -522,14 +524,17 @@ class SingleLegController:
             # --- Recovery transmission (lock NOT held) ---
             if pending_recovery is not None:
                 try:
+                    if not self._fw_ready():
+                        raise RuntimeError(self._fw_refusal())
                     self.ser.reset_output_buffer()
+                    fb = link_frame.FrameBuilder(self.tx_seq.take('leg'), len(pending_recovery))
                     self.ser.write(b'\xAA\xAA')
+                    self.ser.write(fb.header())
                     for step in pending_recovery:
-                        packed = struct.pack('ffff', float(step[0]), float(step[1]),
-                                                     float(step[2]), float(step[3]))
-                        self.ser.write(packed)
+                        self.ser.write(fb.add(link_frame.pack_step(step)))
                         time.sleep(0.01)
                     self.ser.write(self.oneshot_end_marker)
+                    self.ser.write(fb.trailer(self.oneshot_end_marker))
                     self.ser.flush()
                     self.powered_cmd = True
                     self.log("[RECOVERY] Transmission complete")
@@ -550,7 +555,7 @@ class SingleLegController:
                 if now - last_heartbeat >= 0.2:
                     last_heartbeat = now
                     try:
-                        self.ser.write(b'\xAD\xAD')
+                        self.ser.write(link_frame.HEARTBEAT_CMD)
                     except Exception as e:
                         self.log(f"[SERIAL] Heartbeat error: {e}")
                 time.sleep(0.005)
@@ -561,14 +566,18 @@ class SingleLegController:
             # end marker in the output buffer for the next reset_output_buffer()
             # to discard, stranding the Pico mid-frame.
             try:
+                if not self._fw_ready():
+                    raise RuntimeError(self._fw_refusal())
                 self.ser.reset_output_buffer()
+                marker = self.end_marker if cycle else self.oneshot_end_marker
+                fb = link_frame.FrameBuilder(self.tx_seq.take('leg'), len(local_gait))
                 self.ser.write(b'\xAA\xAA')
+                self.ser.write(fb.header())
                 for step in local_gait:
-                    packed = struct.pack('ffff', float(step[0]), float(step[1]),
-                                                 float(step[2]), float(step[3]))
-                    self.ser.write(packed)
+                    self.ser.write(fb.add(link_frame.pack_step(step)))
                     time.sleep(0.001)
-                self.ser.write(self.end_marker if cycle else self.oneshot_end_marker)
+                self.ser.write(marker)
+                self.ser.write(fb.trailer(marker))
                 # Wait for the wire, so the next frame's reset_output_buffer()
                 # cannot cut this one's tail off.
                 self.ser.flush()
@@ -751,6 +760,18 @@ class SingleLegController:
         if not self.powered_cmd:
             return 'RELAXED'
         return 'HOLDING' if self.holding else 'HOMED, IDLE'
+
+    def _fw_ready(self):
+        """Motion frames only go to a Pico that has reported the firmware that
+        speaks link protocol 2; any other would misread them."""
+        with self.serial_lock:
+            return self.tele['fw'] == EXPECTED_PICO_FW
+
+    def _fw_refusal(self):
+        with self.serial_lock:
+            fw = self.tele['fw']
+        return (f"Pico firmware {fw if fw is not None else '(not reported yet)'} does not "
+                f"match {EXPECTED_PICO_FW}. Reflash the Pico (link protocol 2).")
 
     def snapshot(self):
         with self.serial_lock:
@@ -1197,4 +1218,4 @@ def main():
 
 
 if __name__ == '__main__':
-    main()
+    main()
