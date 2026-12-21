@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# Run with: bash Code/Pico/firmware/build.sh
 # Builds apex_pico_firmware.uf2: MicroPython (Pico 2 / RP2350) with Code/Pico frozen in.
 # Output: Code/Pico/firmware/out/apex_pico_firmware.uf2
 set -euo pipefail
